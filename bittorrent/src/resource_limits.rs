@@ -131,9 +131,34 @@ fn memlock_diagnostic(
     }
 }
 
+fn memlock_preflight(config: &Config, status: io::Result<String>) -> Result<Option<String>, Error> {
+    const CAP_IPC_LOCK: u32 = 14;
+    let effective = status.and_then(|status| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid or missing CapEff"))
+    });
+    match effective {
+        // CAP_IPC_LOCK bypasses RLIMIT_MEMLOCK without changing the configured limit.
+        Ok(bits) if bits & (1 << CAP_IPC_LOCK) != 0 => return Ok(None),
+        Ok(_) => {}
+        Err(error) => {
+            return memlock_inspection_failure(
+                config.memlock_strict,
+                "effective capabilities",
+                error,
+            );
+        }
+    }
+    memlock_diagnostic(config, read_limit(libc::RLIMIT_MEMLOCK), page_size())
+}
+
 pub(crate) fn check_memlock_limit(config: &Config) -> Result<(), Error> {
+    // Linux capabilities belong to the calling thread, not necessarily the thread-group leader.
     if let Some(warning) =
-        memlock_diagnostic(config, read_limit(libc::RLIMIT_MEMLOCK), page_size())?
+        memlock_preflight(config, std::fs::read_to_string("/proc/thread-self/status"))?
     {
         log::warn!("{warning}");
     }
@@ -152,6 +177,53 @@ pub(crate) fn limit_text(limit: libc::rlim_t) -> String {
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    #[test]
+    fn effective_ipc_lock_skips_memlock_estimation() {
+        let config = Config {
+            memlock_strict: true,
+            sq_size: 0,
+            ..Config::default()
+        };
+        // An invalid estimate would fail if the budget checks were reached.
+        assert!(
+            memlock_preflight(&config, Ok("CapEff:\t0000000000004000\n".into()))
+                .unwrap()
+                .is_none()
+        );
+        for status in [
+            "CapEff:\t0000000000000000\n",
+            "CapPrm:\t0000000000004000\nCapEff:\t0000000000000000\n",
+            "CapEff:\t0000000000002000\n",
+        ] {
+            assert!(matches!(
+                memlock_preflight(&config, Ok(status.into())),
+                Err(Error::Configuration(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn capability_inspection_failure_uses_existing_inspection_policy() {
+        for strict in [false, true] {
+            let config = Config {
+                memlock_strict: strict,
+                ..Config::default()
+            };
+            for status in [
+                Ok(String::new()),
+                Ok("CapEff:\tnot-hex\n".into()),
+                Err(io::Error::from_raw_os_error(libc::EACCES)),
+            ] {
+                let result = memlock_preflight(&config, status);
+                if strict {
+                    assert!(matches!(result, Err(Error::LimitInspection { .. })));
+                } else {
+                    assert!(result.unwrap().unwrap().contains("check unavailable"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn limit_read_failure_preserves_errno() {

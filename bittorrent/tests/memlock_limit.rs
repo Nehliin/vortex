@@ -54,6 +54,16 @@ fn memlock_budget_is_checked_before_starting() {
         memlock_strict: true,
         ..Config::default()
     };
+    let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .map(|value| u64::from_str_radix(value.trim(), 16).unwrap())
+        .unwrap();
+    if effective & (1 << 14) != 0 {
+        assert_budget_accepted(start(strict));
+        return;
+    }
     let error = start(strict)
         .expect_err("strict mode rejects a zero budget")
         .to_string();
