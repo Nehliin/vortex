@@ -67,6 +67,9 @@ impl Drop for AnonymousMmap {
 pub type Bgid = u16;
 pub type Bid = u16;
 
+// Largest power-of-two capacity accepted by buffer-ring registration.
+const MAX_BUFFER_RING_ENTRIES: usize = 32_768;
+
 pub struct BufferRing {
     bgid: Bgid,
     ring_memory: AnonymousMmap,
@@ -80,14 +83,41 @@ pub struct BufferRing {
 }
 
 impl BufferRing {
-    pub fn new(bgid: Bgid, entries: usize, buf_len: usize) -> io::Result<Self> {
-        if entries & (entries - 1) != 0 || buf_len == 0 || entries == 0 {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    fn allocation_sizes(entries: usize, buf_len: usize) -> io::Result<(usize, usize)> {
+        if !entries.is_power_of_two() || entries > MAX_BUFFER_RING_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "read_buffer_pool_size must be a power of two from 1 to {MAX_BUFFER_RING_ENTRIES}"
+                ),
+            ));
         }
+        if buf_len == 0 || buf_len > u32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "network_read_buffer_size must be between 1 and {} bytes",
+                    u32::MAX
+                ),
+            ));
+        }
+        let overflow = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Buffer-ring allocation size overflow",
+            )
+        };
+        let descriptors = entries
+            .checked_mul(std::mem::size_of::<types::BufRingEntry>())
+            .ok_or_else(overflow)?;
+        let payload = entries.checked_mul(buf_len).ok_or_else(overflow)?;
+        Ok((descriptors, payload))
+    }
 
-        let ring_mem_size = entries * std::mem::size_of::<types::BufRingEntry>();
+    pub fn new(bgid: Bgid, entries: usize, buf_len: usize) -> io::Result<Self> {
+        let (ring_mem_size, payload_size) = Self::allocation_sizes(entries, buf_len)?;
         let ring_memory = AnonymousMmap::new(ring_mem_size)?;
-        let buffer_memory = AnonymousMmap::new(entries * buf_len)?;
+        let buffer_memory = AnonymousMmap::new(payload_size)?;
 
         Ok(Self {
             bgid,
@@ -218,6 +248,21 @@ impl Drop for BufferRing {
     fn drop(&mut self) {
         if self.is_registerd && !std::thread::panicking() {
             panic!("Must unregister before dropping");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BufferRing;
+
+    #[test]
+    fn invalid_buffer_ring_sizes_return_errors_without_allocating() {
+        for (entries, length) in [(0, 16), (3, 16), (65536, 16), (16, 0), (16, usize::MAX)] {
+            let error = BufferRing::new(1, entries, length)
+                .err()
+                .expect("invalid buffer-ring sizes must be rejected");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
     }
 }
