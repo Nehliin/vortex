@@ -46,7 +46,7 @@ fn page_size() -> io::Result<u128> {
 }
 
 fn memlock_budget(storage: u128, percent: u32) -> Result<(u128, u128), Error> {
-    let overflow = || Error::Configuration("MEMLOCK budget overflow".into());
+    let overflow = || io::Error::new(io::ErrorKind::InvalidInput, "MEMLOCK budget overflow");
     let headroom = storage
         .checked_mul(u128::from(percent))
         .ok_or_else(overflow)?
@@ -60,12 +60,13 @@ fn memlock_inspection_failure(
     resource: &'static str,
     source: io::Error,
 ) -> Result<Option<String>, Error> {
-    let error = Error::LimitInspection { resource, source };
     if strict {
-        Err(error)
+        log::warn!("Could not read {resource}: {source}");
+        Err(Error::Io(source))
     } else {
         Ok(Some(format!(
-            "{error}\nMEMLOCK check unavailable; attempting startup because memlock_strict=false."
+            "Could not read {resource}: {source}\n\
+             MEMLOCK check unavailable; attempting startup because memlock_strict=false."
         )))
     }
 }
@@ -103,9 +104,12 @@ fn memlock_diagnostic(
         required
     }
     .div_ceil(1024);
-    let shell_bytes = required_kib
-        .checked_mul(1024)
-        .ok_or_else(|| Error::Configuration("MEMLOCK shell setting overflow".into()))?;
+    let shell_bytes = required_kib.checked_mul(1024).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MEMLOCK shell setting overflow",
+        )
+    })?;
     let guidance = if limit.rlim_max == libc::RLIM_INFINITY || shell_bytes <= limit.rlim_max as u128
     {
         format!("Run `ulimit -Sl {required_kib}` in the launching shell, or reduce queue sizes.")
@@ -207,7 +211,7 @@ mod tests {
         ] {
             assert!(matches!(
                 memlock_preflight(&config, Ok(status.into())),
-                Err(Error::Configuration(_))
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
             ));
         }
     }
@@ -226,7 +230,7 @@ mod tests {
             ] {
                 let result = memlock_preflight(&config, status);
                 if strict {
-                    assert!(matches!(result, Err(Error::LimitInspection { .. })));
+                    assert!(matches!(result, Err(Error::Io(_))));
                 } else {
                     assert!(result.unwrap().unwrap().contains("check unavailable"));
                 }
@@ -298,7 +302,10 @@ mod tests {
             .is_none()
         );
         assert_eq!(memlock_budget(3, 50).unwrap(), (2, 5));
-        assert!(memlock_budget(u128::MAX, 1).is_err());
+        assert!(matches!(
+            memlock_budget(u128::MAX, 1),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+        ));
     }
 
     #[test]
@@ -376,6 +383,7 @@ mod tests {
                 let result = memlock_diagnostic(&config, limit, page);
                 if strict {
                     let error = result.unwrap_err();
+                    assert!(matches!(&error, Error::Io(_)));
                     assert_eq!(
                         error
                             .source()

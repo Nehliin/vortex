@@ -10,6 +10,10 @@ const CHILD: &str = "VORTEX_TEST_RING_FAILURE_ERRNO";
 #[test]
 fn ring_initialization_failures_preserve_errno_and_guidance() {
     if let Ok(errno) = std::env::var(CHILD) {
+        env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Warn)
+            .try_init()
+            .unwrap();
         let errno: i32 = errno.parse().unwrap();
         let mut events: spsc::Queue<TorrentEvent, 512> = spsc::Queue::new();
         let (event_tx, _event_rc) = events.split();
@@ -41,15 +45,6 @@ fn ring_initialization_failures_preserve_errno_and_guidance() {
                 .raw_os_error(),
             Some(errno)
         );
-        let message = error.to_string();
-        assert_eq!(
-            message.contains("RLIMIT_MEMLOCK"),
-            errno == libc::ENOMEM,
-            "{message}"
-        );
-        if errno == libc::ENOMEM {
-            assert!(message.contains("ulimit -Sl"), "{message}");
-        }
         return;
     }
 
@@ -82,5 +77,13 @@ fn ring_initialization_failures_preserve_errno_and_guidance() {
             String::from_utf8_lossy(&output.stdout)
         );
         assert!(trace.contains("(INJECTED)"), "{syscall}: {trace}");
+        assert_eq!(
+            trace.contains("RLIMIT_MEMLOCK"),
+            errno == libc::ENOMEM,
+            "{trace}"
+        );
+        if errno == libc::ENOMEM {
+            assert!(trace.contains("ulimit -Sl"), "{trace}");
+        }
     }
 }

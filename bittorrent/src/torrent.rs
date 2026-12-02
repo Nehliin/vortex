@@ -36,32 +36,22 @@ use crate::TorrentMetadata;
 pub enum Error {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
-    #[error(
-        "Could not initialize torrent I/O: {0}\n\
-         Locked-memory limits (RLIMIT_MEMLOCK) or memory pressure may be responsible.\n\
-         Check `ulimit -Sl` and `ulimit -Hl`, or try smaller queues/buffer rings and fewer torrents."
-    )]
-    RingMemory(#[source] io::Error),
     #[error("Peer provider disconnected")]
     PeerProviderDisconnect,
-    #[error("Could not read {resource}: {source}")]
-    LimitInspection {
-        resource: &'static str,
-        #[source]
-        source: io::Error,
-    },
-    #[error("Invalid torrent configuration: {0}")]
-    Configuration(String),
     #[error("{0}")]
     ResourceBudget(String),
 }
 
 impl Error {
     pub(crate) fn ring_initialization(error: io::Error) -> Self {
-        match error.raw_os_error() {
-            Some(libc::ENOMEM) => Self::RingMemory(error),
-            _ => Self::Io(error),
+        if error.raw_os_error() == Some(libc::ENOMEM) {
+            log::warn!(
+                "Could not initialize torrent I/O: {error}\n\
+                 Locked-memory limits (RLIMIT_MEMLOCK) or memory pressure may be responsible.\n\
+                 Check `ulimit -Sl` and `ulimit -Hl`, or try smaller queues/buffer rings and fewer torrents."
+            );
         }
+        Self::Io(error)
     }
 }
 
@@ -147,16 +137,20 @@ impl Default for Config {
 impl Config {
     pub(crate) fn validate_ring_config(mut self) -> Result<Self, Error> {
         if self.sq_size == 0 || self.cq_size == 0 {
-            return Err(Error::Configuration(
-                "sq_size and cq_size must be nonzero".into(),
-            ));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sq_size and cq_size must be nonzero",
+            )
+            .into());
         }
         self.sq_size = self.sq_size.min(MAX_SQ_ENTRIES).next_power_of_two();
         self.cq_size = self.cq_size.min(MAX_CQ_ENTRIES).next_power_of_two();
         if self.cq_size < self.sq_size {
-            return Err(Error::Configuration(
-                "cq_size must be at least sq_size after clamping and rounding".into(),
-            ));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cq_size must be at least sq_size after clamping and rounding",
+            )
+            .into());
         }
         Ok(self)
     }
@@ -164,14 +158,21 @@ impl Config {
     /// Estimate ring storage, not the kernel's version-dependent MEMLOCK charge.
     pub(crate) fn estimated_ring_storage_bytes(&self, page_size: u128) -> Result<u128, Error> {
         if !page_size.is_power_of_two() {
-            return Err(Error::Configuration(
-                "page size must be a nonzero power of two".into(),
-            ));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page size must be a nonzero power of two",
+            )
+            .into());
         }
         let config = self.validate_ring_config()?;
         let sq_entries = u128::from(config.sq_size);
         let cq_entries = u128::from(config.cq_size);
-        let overflow = || Error::Configuration("Ring storage estimate overflow".into());
+        let overflow = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Ring storage estimate overflow",
+            )
+        };
         let page_round = |bytes: u128| {
             bytes
                 .div_ceil(page_size)
@@ -204,6 +205,7 @@ impl Config {
         sqes.checked_add(rings)
             .and_then(|bytes| bytes.checked_add(buffers))
             .ok_or_else(overflow)
+            .map_err(Into::into)
     }
 }
 
@@ -243,9 +245,10 @@ impl Torrent {
     /// estimated base ring storage. Missing configured headroom only logs a warning.
     /// Effective CAP_IPC_LOCK bypasses these budget checks. Set `memlock_strict`
     /// to reject inspection failures instead of warning.
-    /// Returns [`Error::RingMemory`] on an io_uring setup or buffer registration
-    /// `ENOMEM`, preserving the original I/O error. Passing preflight does not reserve
-    /// shared-user capacity or guarantee allocation under kernel memory pressure.
+    /// Returns [`Error::Io`] on an io_uring setup or buffer registration failure,
+    /// preserving the original I/O error and logging guidance for `ENOMEM`.
+    /// Passing preflight does not reserve shared-user capacity or guarantee
+    /// allocation under kernel memory pressure.
     pub fn start(
         &mut self,
         event_tx: Producer<TorrentEvent>,
@@ -976,16 +979,16 @@ mod tests {
     use std::error::Error as _;
 
     #[test]
-    fn ring_initialization_errors_preserve_errno_and_classify_memory_failures() {
-        for (errno, memory_failure) in [(libc::ENOMEM, true), (libc::EINVAL, false)] {
+    fn ring_initialization_errors_use_io_and_preserve_errno() {
+        for errno in [libc::ENOMEM, libc::EINVAL] {
             let error = Error::ring_initialization(std::io::Error::from_raw_os_error(errno));
+            assert!(matches!(&error, Error::Io(_)));
             let source = error
                 .source()
                 .unwrap()
                 .downcast_ref::<std::io::Error>()
                 .unwrap();
             assert_eq!(source.raw_os_error(), Some(errno));
-            assert_eq!(error.to_string().contains("RLIMIT_MEMLOCK"), memory_failure);
         }
     }
 
@@ -1034,14 +1037,17 @@ mod tests {
                 ..Config::default()
             },
         ] {
-            assert!(config.estimated_ring_storage_bytes(4096).is_err());
+            assert!(matches!(
+                config.estimated_ring_storage_bytes(4096),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
         }
         for page_size in [0, 3, 1 << 126] {
-            assert!(
+            assert!(matches!(
                 Config::default()
-                    .estimated_ring_storage_bytes(page_size)
-                    .is_err()
-            );
+                    .estimated_ring_storage_bytes(page_size),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
         }
         let config = Config {
             sq_size: 100,
