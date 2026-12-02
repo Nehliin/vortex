@@ -96,22 +96,31 @@ fn memlock_diagnostic(
     if limit.rlim_cur as u128 >= required {
         return Ok(None);
     }
-    let required_kib = required.div_ceil(1024);
+    let insufficient_storage = (limit.rlim_cur as u128) < storage;
+    let required_kib = if insufficient_storage {
+        storage
+    } else {
+        required
+    }
+    .div_ceil(1024);
     let shell_bytes = required_kib
         .checked_mul(1024)
         .ok_or_else(|| Error::Configuration("MEMLOCK shell setting overflow".into()))?;
     let guidance = if limit.rlim_max == libc::RLIM_INFINITY || shell_bytes <= limit.rlim_max as u128
     {
-        format!(
-            "Run `ulimit -Sl {required_kib}` in the launching shell, or reduce queue sizes/headroom."
-        )
+        format!("Run `ulimit -Sl {required_kib}` in the launching shell, or reduce queue sizes.")
     } else {
         format!(
-            "The shell setting of {required_kib} KiB exceeds the hard limit. Reduce queue sizes/headroom or arrange a higher hard limit."
+            "The shell setting of {required_kib} KiB exceeds the hard limit. Reduce queue sizes or arrange a higher hard limit."
         )
     };
+    let reason = if insufficient_storage {
+        "Estimated ring storage exceeds the RLIMIT_MEMLOCK soft limit."
+    } else {
+        "Estimated ring storage fits, but the RLIMIT_MEMLOCK soft limit is below the recommended headroom."
+    };
     let mut message = format!(
-        "Estimated ring storage plus headroom exceeds the RLIMIT_MEMLOCK soft limit.\n\
+        "{reason}\n\
          Storage: {storage} bytes; headroom: {headroom} bytes ({}%); budget: {required} bytes.\n\
          Effective SQ: {}; CQ: {}; buffer-ring entries: {}.\n\
          Limits in bytes: soft {}; hard {} (`ulimit -Sl` / `ulimit -Hl` show KiB).\n\
@@ -123,10 +132,10 @@ fn memlock_diagnostic(
         limit_text(limit.rlim_cur),
         limit_text(limit.rlim_max),
     );
-    if config.memlock_strict {
+    if insufficient_storage {
         Err(Error::ResourceBudget(message))
     } else {
-        message.push_str("\nAttempting startup because memlock_strict=false.");
+        message.push_str("\nAttempting startup; headroom is advisory.");
         Ok(Some(message))
     }
 }
@@ -243,37 +252,38 @@ mod tests {
     }
 
     #[test]
-    fn memlock_policy_is_advisory_unless_strict_is_selected() {
-        let config = Config::default();
-        let limit = || {
-            Ok(libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 8 * 1024 * 1024,
-            })
-        };
-        let warning = memlock_diagnostic(&config, limit(), Ok(4096))
-            .unwrap()
-            .unwrap();
-        assert!(warning.contains("ulimit -Sl 696"));
-        assert!(warning.contains("memlock_strict=false"));
-        let strict = Config {
-            memlock_strict: true,
-            ..config
-        };
-        assert!(memlock_diagnostic(&strict, limit(), Ok(4096)).is_err());
-        for (soft, accepted) in [(712703, false), (712704, true)] {
-            let limit = Ok(libc::rlimit {
-                rlim_cur: soft,
-                rlim_max: 8388608,
-            });
-            assert_eq!(
-                memlock_diagnostic(&strict, limit, Ok(4096)).is_ok(),
-                accepted
-            );
+    fn memlock_requires_base_storage_but_only_warns_for_headroom() {
+        for strict in [false, true] {
+            let config = Config {
+                memlock_strict: strict,
+                ..Config::default()
+            };
+            for (soft, rejected, warned) in [
+                (0, true, false),
+                (356351, true, false),
+                (356352, false, true),
+                (712703, false, true),
+                (712704, false, false),
+                (712705, false, false),
+            ] {
+                let result = memlock_diagnostic(
+                    &config,
+                    Ok(libc::rlimit {
+                        rlim_cur: soft,
+                        rlim_max: 8388608,
+                    }),
+                    Ok(4096),
+                );
+                if rejected {
+                    assert!(matches!(result, Err(Error::ResourceBudget(_))));
+                } else {
+                    assert_eq!(result.unwrap().is_some(), warned);
+                }
+            }
         }
         let no_headroom = Config {
             memlock_headroom_percent: 0,
-            ..strict
+            ..Config::default()
         };
         assert!(
             memlock_diagnostic(
@@ -301,15 +311,15 @@ mod tests {
             })
         };
         let warning = memlock_diagnostic(&config, limit(0, 0), Ok(4096))
-            .unwrap()
-            .unwrap();
-        assert!(!warning.contains("ulimit -Sl 696"));
+            .unwrap_err()
+            .to_string();
+        assert!(!warning.contains("ulimit -Sl 348"));
         assert!(warning.contains("exceeds the hard limit"));
         let warning = memlock_diagnostic(&config, limit(0, libc::RLIM_INFINITY), Ok(4096))
-            .unwrap()
-            .unwrap();
+            .unwrap_err()
+            .to_string();
         assert!(warning.contains("hard unlimited"));
-        assert!(warning.contains("ulimit -Sl 696"));
+        assert!(warning.contains("ulimit -Sl 348"));
         assert!(
             memlock_diagnostic(
                 &config,
@@ -335,7 +345,7 @@ mod tests {
             memlock_headroom_percent: 1,
             ..config
         };
-        let warning = memlock_diagnostic(&fractional, limit(0, 359916), Ok(4096))
+        let warning = memlock_diagnostic(&fractional, limit(356352, 359916), Ok(4096))
             .unwrap()
             .unwrap();
         assert!(warning.contains("exceeds the hard limit"));

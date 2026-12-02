@@ -65,8 +65,9 @@ fn memlock_budget_is_checked_before_starting() {
         return;
     }
     let error = start(strict)
-        .expect_err("strict mode rejects a zero budget")
+        .expect_err("a zero budget must be rejected")
         .to_string();
+    assert!(start(Config::default()).is_err());
     assert!(error.contains("RLIMIT_MEMLOCK"), "{error}");
     assert!(error.contains("headroom"), "{error}");
     assert!(error.contains("ulimit -Hl"), "{error}");
@@ -84,9 +85,10 @@ fn memlock_budget_is_checked_before_starting() {
     set_soft_limit(&mut limit, required_kib * 1024);
     assert_budget_accepted(start(strict));
     set_soft_limit(&mut limit, required_kib * 1024 - 1);
-    assert!(start(strict).is_err(), "headroom is required too");
+    assert!(start(strict).is_err(), "the base estimate must fit");
+    set_soft_limit(&mut limit, required_kib * 1024);
     assert_budget_accepted(start(Config {
-        memlock_headroom_percent: 0,
+        memlock_headroom_percent: 200,
         ..strict
     }));
 

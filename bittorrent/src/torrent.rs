@@ -103,7 +103,8 @@ pub struct Config {
     pub cq_size: u32,
     /// Controls the size of the io_uring submission queue
     pub sq_size: u32,
-    /// Reject an insufficient estimated MEMLOCK budget instead of logging a warning.
+    /// Reject MEMLOCK inspection failures instead of logging a warning.
+    /// Insufficient base storage always fails; missing headroom only warns.
     pub memlock_strict: bool,
     /// Extra ring-storage budget as a percentage of the estimate. Defaults to 100%.
     pub memlock_headroom_percent: u32,
@@ -238,9 +239,10 @@ impl Torrent {
     /// the event loop happens via the mpsc command queue. Torrent events will be sent to the
     /// consumer of the `event_tx` spsc channel.
     ///
-    /// MEMLOCK estimates are logged as warnings by default. Set `memlock_strict`
-    /// to return [`Error::ResourceBudget`] for an insufficient estimated budget,
-    /// including configured headroom.
+    /// Returns [`Error::ResourceBudget`] if the MEMLOCK soft limit is below the
+    /// estimated base ring storage. Missing configured headroom only logs a warning.
+    /// Effective CAP_IPC_LOCK bypasses these budget checks. Set `memlock_strict`
+    /// to reject inspection failures instead of warning.
     /// Returns [`Error::RingMemory`] on an io_uring setup or buffer registration
     /// `ENOMEM`, preserving the original I/O error. Passing preflight does not reserve
     /// shared-user capacity or guarantee allocation under kernel memory pressure.

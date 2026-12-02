@@ -6,26 +6,11 @@ use heapless::spsc;
 use vortex_bittorrent::{Command, Config, PeerId, State, Torrent, TorrentEvent};
 
 const CHILD: &str = "VORTEX_TEST_RING_FAILURE_ERRNO";
-const LOW_MEMLOCK: &str = "VORTEX_TEST_RING_FAILURE_LOW_MEMLOCK";
 
 #[test]
 fn ring_initialization_failures_preserve_errno_and_guidance() {
     if let Ok(errno) = std::env::var(CHILD) {
         let errno: i32 = errno.parse().unwrap();
-        if std::env::var(LOW_MEMLOCK).as_deref() == Ok("1") {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: initialized writable output storage outlives the call.
-            assert_eq!(
-                unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) },
-                0
-            );
-            limit.rlim_cur = 0;
-            // SAFETY: initialized limits; only this child process's soft limit changes.
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) }, 0);
-        }
         let mut events: spsc::Queue<TorrentEvent, 512> = spsc::Queue::new();
         let (event_tx, _event_rc) = events.split();
         let (command_tx, command_rc) = std::sync::mpsc::sync_channel(1);
@@ -68,13 +53,12 @@ fn ring_initialization_failures_preserve_errno_and_guidance() {
         return;
     }
 
-    for (syscall, name, errno, low_memlock) in [
-        ("io_uring_setup", "ENOMEM", libc::ENOMEM, false),
-        ("io_uring_register", "ENOMEM", libc::ENOMEM, false),
-        ("io_uring_setup", "EINVAL", libc::EINVAL, false),
-        ("io_uring_register", "EINVAL", libc::EINVAL, false),
-        ("io_uring_register", "EEXIST", libc::EEXIST, false),
-        ("io_uring_setup", "ENOMEM", libc::ENOMEM, true),
+    for (syscall, name, errno) in [
+        ("io_uring_setup", "ENOMEM", libc::ENOMEM),
+        ("io_uring_register", "ENOMEM", libc::ENOMEM),
+        ("io_uring_setup", "EINVAL", libc::EINVAL),
+        ("io_uring_register", "EINVAL", libc::EINVAL),
+        ("io_uring_register", "EEXIST", libc::EEXIST),
     ] {
         let output = ProcessCommand::new("strace")
             .arg("-f")
@@ -89,7 +73,6 @@ fn ring_initialization_failures_preserve_errno_and_guidance() {
                 "--nocapture",
             ])
             .env(CHILD, errno.to_string())
-            .env(LOW_MEMLOCK, if low_memlock { "1" } else { "0" })
             .output()
             .expect("strace must be installed for the initialization fault-injection test");
         let trace = String::from_utf8_lossy(&output.stderr);
