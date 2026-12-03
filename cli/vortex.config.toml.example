@@ -42,10 +42,8 @@ cq_size = 4096
 # io-uring submission queue size
 sq_size = 4096
 
-# Fail if MEMLOCK limits/capabilities cannot be inspected, instead of warning.
 # A limit below estimated base storage always fails; missing headroom only warns.
-memlock_strict = false
-
+# Inspection failures warn and allow startup to proceed.
 # Advisory headroom above estimated ring storage, in percent (100 doubles the estimate).
 memlock_headroom_percent = 100
 

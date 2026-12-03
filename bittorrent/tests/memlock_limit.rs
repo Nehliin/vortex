@@ -50,10 +50,7 @@ fn memlock_budget_is_checked_before_starting() {
         0
     );
     set_soft_limit(&mut limit, 0);
-    let strict = Config {
-        memlock_strict: true,
-        ..Config::default()
-    };
+    let config = Config::default();
     let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
     let effective = status
         .lines()
@@ -61,13 +58,12 @@ fn memlock_budget_is_checked_before_starting() {
         .map(|value| u64::from_str_radix(value.trim(), 16).unwrap())
         .unwrap();
     if effective & (1 << 14) != 0 {
-        assert_budget_accepted(start(strict));
+        assert_budget_accepted(start(config));
         return;
     }
-    let error = start(strict)
+    let error = start(config)
         .expect_err("a zero budget must be rejected")
         .to_string();
-    assert!(start(Config::default()).is_err());
     assert!(error.contains("RLIMIT_MEMLOCK"), "{error}");
     assert!(error.contains("headroom"), "{error}");
     assert!(error.contains("ulimit -Hl"), "{error}");
@@ -83,19 +79,19 @@ fn memlock_budget_is_checked_before_starting() {
         .parse()
         .unwrap();
     set_soft_limit(&mut limit, required_kib * 1024);
-    assert_budget_accepted(start(strict));
+    assert_budget_accepted(start(config));
     set_soft_limit(&mut limit, required_kib * 1024 - 1);
-    assert!(start(strict).is_err(), "the base estimate must fit");
+    assert!(start(config).is_err(), "the base estimate must fit");
     set_soft_limit(&mut limit, required_kib * 1024);
     assert_budget_accepted(start(Config {
         memlock_headroom_percent: 200,
-        ..strict
+        ..config
     }));
 
     let small = Config {
         sq_size: 64,
         cq_size: 64,
-        ..strict
+        ..config
     };
     assert_budget_accepted(start(small));
     for config in [

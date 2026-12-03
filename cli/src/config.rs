@@ -150,14 +150,11 @@ mod tests {
     use super::VortexConfig;
 
     #[test]
-    fn older_configs_default_to_advisory_memlock_inspection_failures() {
+    fn older_configs_default_memlock_headroom() {
         let config: VortexConfig = toml::from_str("[bittorrent]\nmax_connections = 16").unwrap();
-        assert!(!config.bittorrent.memlock_strict);
         assert_eq!(config.bittorrent.memlock_headroom_percent, 100);
         let config: VortexConfig =
-            toml::from_str("[bittorrent]\nmemlock_strict = true\nmemlock_headroom_percent = 25")
-                .unwrap();
-        assert!(config.bittorrent.memlock_strict);
+            toml::from_str("[bittorrent]\nmemlock_headroom_percent = 25").unwrap();
         assert_eq!(config.bittorrent.memlock_headroom_percent, 25);
     }
 }

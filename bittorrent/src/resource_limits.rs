@@ -55,20 +55,11 @@ fn memlock_budget(storage: u128, percent: u32) -> Result<(u128, u128), Error> {
     Ok((headroom, required))
 }
 
-fn memlock_inspection_failure(
-    strict: bool,
-    resource: &'static str,
-    source: io::Error,
-) -> Result<Option<String>, Error> {
-    if strict {
-        log::warn!("Could not read {resource}: {source}");
-        Err(Error::Io(source))
-    } else {
-        Ok(Some(format!(
-            "Could not read {resource}: {source}\n\
-             MEMLOCK check unavailable; attempting startup because memlock_strict=false."
-        )))
-    }
+fn memlock_inspection_failure(resource: &str, source: io::Error) -> String {
+    format!(
+        "Could not read {resource}: {source}\n\
+         MEMLOCK check unavailable; attempting startup."
+    )
 }
 
 fn memlock_diagnostic(
@@ -80,7 +71,7 @@ fn memlock_diagnostic(
     let limit = match limit {
         Ok(limit) => limit,
         Err(error) => {
-            return memlock_inspection_failure(config.memlock_strict, "RLIMIT_MEMLOCK", error);
+            return Ok(Some(memlock_inspection_failure("RLIMIT_MEMLOCK", error)));
         }
     };
     if limit.rlim_cur == libc::RLIM_INFINITY {
@@ -89,7 +80,7 @@ fn memlock_diagnostic(
     let page_size = match page_size {
         Ok(size) => size,
         Err(error) => {
-            return memlock_inspection_failure(config.memlock_strict, "system page size", error);
+            return Ok(Some(memlock_inspection_failure("system page size", error)));
         }
     };
     let storage = config.estimated_ring_storage_bytes(page_size)?;
@@ -158,11 +149,10 @@ fn memlock_preflight(config: &Config, status: io::Result<String>) -> Result<Opti
         Ok(bits) if bits & (1 << CAP_IPC_LOCK) != 0 => return Ok(None),
         Ok(_) => {}
         Err(error) => {
-            return memlock_inspection_failure(
-                config.memlock_strict,
+            return Ok(Some(memlock_inspection_failure(
                 "effective capabilities",
                 error,
-            );
+            )));
         }
     }
     memlock_diagnostic(config, read_limit(libc::RLIMIT_MEMLOCK), page_size())
@@ -189,12 +179,10 @@ pub(crate) fn limit_text(limit: libc::rlim_t) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error as _;
 
     #[test]
     fn effective_ipc_lock_skips_memlock_estimation() {
         let config = Config {
-            memlock_strict: true,
             sq_size: 0,
             ..Config::default()
         };
@@ -217,24 +205,17 @@ mod tests {
     }
 
     #[test]
-    fn capability_inspection_failure_uses_existing_inspection_policy() {
-        for strict in [false, true] {
-            let config = Config {
-                memlock_strict: strict,
-                ..Config::default()
-            };
-            for status in [
-                Ok(String::new()),
-                Ok("CapEff:\tnot-hex\n".into()),
-                Err(io::Error::from_raw_os_error(libc::EACCES)),
-            ] {
-                let result = memlock_preflight(&config, status);
-                if strict {
-                    assert!(matches!(result, Err(Error::Io(_))));
-                } else {
-                    assert!(result.unwrap().unwrap().contains("check unavailable"));
-                }
-            }
+    fn capability_inspection_failure_warns_and_allows_startup() {
+        let config = Config::default();
+        for status in [
+            Ok(String::new()),
+            Ok("CapEff:\tnot-hex\n".into()),
+            Err(io::Error::from_raw_os_error(libc::EACCES)),
+        ] {
+            let result = memlock_preflight(&config, status);
+            let warning = result.unwrap().unwrap();
+            assert!(warning.contains("effective capabilities"));
+            assert!(warning.contains("check unavailable; attempting startup"));
         }
     }
 
@@ -257,32 +238,27 @@ mod tests {
 
     #[test]
     fn memlock_requires_base_storage_but_only_warns_for_headroom() {
-        for strict in [false, true] {
-            let config = Config {
-                memlock_strict: strict,
-                ..Config::default()
-            };
-            for (soft, rejected, warned) in [
-                (0, true, false),
-                (356351, true, false),
-                (356352, false, true),
-                (712703, false, true),
-                (712704, false, false),
-                (712705, false, false),
-            ] {
-                let result = memlock_diagnostic(
-                    &config,
-                    Ok(libc::rlimit {
-                        rlim_cur: soft,
-                        rlim_max: 8388608,
-                    }),
-                    Ok(4096),
-                );
-                if rejected {
-                    assert!(matches!(result, Err(Error::ResourceBudget(_))));
-                } else {
-                    assert_eq!(result.unwrap().is_some(), warned);
-                }
+        let config = Config::default();
+        for (soft, rejected, warned) in [
+            (0, true, false),
+            (356351, true, false),
+            (356352, false, true),
+            (712703, false, true),
+            (712704, false, false),
+            (712705, false, false),
+        ] {
+            let result = memlock_diagnostic(
+                &config,
+                Ok(libc::rlimit {
+                    rlim_cur: soft,
+                    rlim_max: 8388608,
+                }),
+                Ok(4096),
+            );
+            if rejected {
+                assert!(matches!(result, Err(Error::ResourceBudget(_))));
+            } else {
+                assert_eq!(result.unwrap().is_some(), warned);
             }
         }
         let no_headroom = Config {
@@ -360,43 +336,31 @@ mod tests {
     }
 
     #[test]
-    fn memlock_inspection_errors_warn_or_preserve_the_source_in_strict_mode() {
-        for strict in [false, true] {
-            let config = Config {
-                memlock_strict: strict,
-                ..Config::default()
+    fn memlock_inspection_errors_warn_and_allow_startup() {
+        let config = Config::default();
+        for failed_limit in [true, false] {
+            let limit = if failed_limit {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            } else {
+                Ok(libc::rlimit {
+                    rlim_cur: 8192,
+                    rlim_max: 8192,
+                })
             };
-            for failed_limit in [true, false] {
-                let limit = if failed_limit {
-                    Err(io::Error::from_raw_os_error(libc::EPERM))
-                } else {
-                    Ok(libc::rlimit {
-                        rlim_cur: 8192,
-                        rlim_max: 8192,
-                    })
-                };
-                let page = if failed_limit {
-                    Ok(4096)
-                } else {
-                    Err(io::Error::from_raw_os_error(libc::EPERM))
-                };
-                let result = memlock_diagnostic(&config, limit, page);
-                if strict {
-                    let error = result.unwrap_err();
-                    assert!(matches!(&error, Error::Io(_)));
-                    assert_eq!(
-                        error
-                            .source()
-                            .unwrap()
-                            .downcast_ref::<io::Error>()
-                            .unwrap()
-                            .raw_os_error(),
-                        Some(libc::EPERM)
-                    );
-                } else {
-                    assert!(result.unwrap().unwrap().contains("check unavailable"));
-                }
-            }
+            let page = if failed_limit {
+                Ok(4096)
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            };
+            let result = memlock_diagnostic(&config, limit, page);
+            let warning = result.unwrap().unwrap();
+            assert!(warning.contains(if failed_limit {
+                "RLIMIT_MEMLOCK"
+            } else {
+                "system page size"
+            }));
+            assert!(warning.contains(&io::Error::from_raw_os_error(libc::EPERM).to_string()));
+            assert!(warning.contains("check unavailable; attempting startup"));
         }
     }
 }

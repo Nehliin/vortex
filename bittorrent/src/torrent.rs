@@ -93,9 +93,6 @@ pub struct Config {
     pub cq_size: u32,
     /// Controls the size of the io_uring submission queue
     pub sq_size: u32,
-    /// Reject MEMLOCK inspection failures instead of logging a warning.
-    /// Insufficient base storage always fails; missing headroom only warns.
-    pub memlock_strict: bool,
     /// Extra ring-storage budget as a percentage of the estimate. Defaults to 100%.
     pub memlock_headroom_percent: u32,
     /// The event loop will wait for at least these amont of completion events
@@ -123,7 +120,6 @@ impl Default for Config {
             seeding_piece_quota: 20,
             cq_size: 4096,
             sq_size: 4096,
-            memlock_strict: false,
             memlock_headroom_percent: 100,
             completion_event_want: 32,
             network_read_buffer_size: (SUBPIECE_SIZE * 2) as usize,
@@ -243,8 +239,8 @@ impl Torrent {
     ///
     /// Returns [`Error::ResourceBudget`] if the MEMLOCK soft limit is below the
     /// estimated base ring storage. Missing configured headroom only logs a warning.
-    /// Effective CAP_IPC_LOCK bypasses these budget checks. Set `memlock_strict`
-    /// to reject inspection failures instead of warning.
+    /// Effective CAP_IPC_LOCK bypasses these budget checks. Inspection failures
+    /// log a warning and allow startup to proceed.
     /// Returns [`Error::Io`] on an io_uring setup or buffer registration failure,
     /// preserving the original I/O error and logging guidance for `ENOMEM`.
     /// Passing preflight does not reserve shared-user capacity or guarantee
