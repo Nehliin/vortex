@@ -125,41 +125,20 @@ impl BufferRing {
         // Safety: The ring, represented by the ring_start and the ring_entries remains valid until
         // it is unregistered. The backing store is an AnonymousMmap which remains valid until it
         // is dropped which in this case, is when Self is dropped.
-        let res = unsafe {
+        unsafe {
             submitter.register_buf_ring_with_flags(
                 self.ring_memory.addr.as_ptr() as _,
                 self.entries as u16,
                 self.bgid,
                 0,
             )
-        };
-
-        if let Err(e) = res {
-            match e.raw_os_error() {
-                Some(libc::EINVAL) => {
-                    // using buf_ring requires kernel 5.19 or greater.
-                    return Err(io::Error::other(format!(
-                        "buf_ring.register returned {e}, most likely indicating this kernel is not 5.19+"
-                    )));
-                }
-                Some(libc::EEXIST) => {
-                    // Registering a duplicate bgid is not allowed. There is an `unregister`
-                    // operations that can remove the first, but care must be taken that there
-                    // are no outstanding operations that will still return a buffer from that
-                    // one.
-                    return Err(io::Error::other(format!(
-                        "buf_ring.register returned `{}`, indicating the attempted buffer group id {} was already registered",
-                        e, self.bgid
-                    )));
-                }
-                _ => {
-                    return Err(io::Error::other(format!(
-                        "buf_ring.register returned `{}` for group id {}",
-                        e, self.bgid
-                    )));
-                }
-            }
-        };
+        }
+        .inspect_err(|error| {
+            log::debug!(
+                "Buffer-ring registration failed for group {}: {error}",
+                self.bgid
+            );
+        })?;
 
         let mask = (self.entries - 1) as u16;
         unsafe {
@@ -181,7 +160,7 @@ impl BufferRing {
         }
         self.is_registerd = true;
 
-        res
+        Ok(())
     }
 
     pub fn return_bid(&mut self, bid: Bid) {
