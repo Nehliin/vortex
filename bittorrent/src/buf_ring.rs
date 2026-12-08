@@ -107,9 +107,9 @@ impl BufferRing {
                 "Buffer-ring allocation size overflow",
             )
         };
-        let descriptors = entries
-            .checked_mul(std::mem::size_of::<types::BufRingEntry>())
-            .ok_or_else(overflow)?;
+        // 32_768 entries * 16 B = 512 KiB, so this fits in a 32-bit usize.
+        let descriptors = entries * std::mem::size_of::<types::BufRingEntry>();
+        // buf_len can be u32::MAX, so the product may not fit a 32-bit usize.
         let payload = entries.checked_mul(buf_len).ok_or_else(overflow)?;
         Ok((descriptors, payload))
     }
