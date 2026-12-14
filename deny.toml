@@ -17,9 +17,9 @@ skip = [
     { name = "crypto-common", version = "*" },
     { name = "block-buffer", version = "*" },
     { name = "itertools", version = "*" },
-    { name = "getrandom", version = "*" },
     { name = "cpufeatures", version = "*" },
-    { name = "r-efi", version = "*" },
+    { name = "windows-sys", version = "0.61.*" },
+    { name = "windows-link", version = "0.2.*" },
     { name = "lru", version = "*" },
     { name = "syn", version = "*" },
     # thanks to lava-torrent
