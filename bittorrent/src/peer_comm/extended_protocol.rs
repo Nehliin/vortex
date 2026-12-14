@@ -16,6 +16,7 @@ use super::{peer_connection::DisconnectReason, peer_protocol::PeerMessage};
 
 pub const UT_METADATA: &str = "ut_metadata";
 pub const UPLOAD_ONLY: &str = "upload_only";
+pub const LT_DONTHAVE: &str = "lt_donthave";
 
 pub fn init_extension<'state>(
     id: u8,
@@ -48,12 +49,13 @@ pub fn init_extension<'state>(
             Ok(Some(Box::new(metadata)))
         }
         UPLOAD_ONLY => Ok(Some(Box::new(UploadOnlyExtension::new(id)))),
+        LT_DONTHAVE => Ok(Some(Box::new(DontHaveExtension::new()))),
         _ => Ok(None),
     }
 }
 
 // Supported extensions and this clients ID for them
-pub const EXTENSIONS: [(&str, u8); 2] = [(UT_METADATA, 1), (UPLOAD_ONLY, 2)];
+pub const EXTENSIONS: [(&str, u8); 3] = [(UT_METADATA, 1), (UPLOAD_ONLY, 2), (LT_DONTHAVE, 3)];
 
 /// The handshake message this peer should send to anyone supporting the
 /// extension
@@ -373,6 +375,58 @@ impl ExtensionProtocol for MetadataExtension {
             total_piece: self.num_pieces(),
             completed_pieces: self.completed.count_ones(),
         });
+        Ok(())
+    }
+}
+
+pub struct DontHaveExtension {}
+
+impl DontHaveExtension {
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl ExtensionProtocol for DontHaveExtension {
+    fn handle_message<'state>(
+        &mut self,
+        data: Bytes,
+        state: &mut StateRef<'state>,
+        connection: &mut PeerConnection,
+    ) -> Result<(), DisconnectReason> {
+        if data.len() < 4 {
+            return Err(DisconnectReason::ProtocolError(
+                "DontHave payload too short",
+            ));
+        }
+        let index = u32::from_be_bytes(data[..4].try_into().unwrap()) as i32;
+
+        let Some(torrent_state) = state.state() else {
+            return Ok(());
+        };
+
+        if index < 0 || index >= torrent_state.num_pieces() as i32 {
+            return Err(DisconnectReason::ProtocolError(
+                "DontHave index out of range",
+            ));
+        }
+
+        let still_interested = torrent_state
+            .piece_selector
+            .peer_lost_piece(connection.conn_id, index as usize);
+
+        if !connection.fast_ext {
+            connection.queued.retain(|s| s.index != index);
+            connection.inflight.retain(|s| s.index != index);
+            connection.fill_request_queue();
+        } else {
+            connection.queued.retain(|s| s.index != index);
+        }
+
+        if connection.is_interesting && !still_interested {
+            connection.not_interested();
+        }
+
         Ok(())
     }
 }

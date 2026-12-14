@@ -194,6 +194,18 @@ impl PieceSelector {
         self.interesting_peer_pieces.get(connection_id)
     }
 
+    /// Flip a peer's "interesting pieces" bitfield to reflect that the peer
+    /// no longer has `index`.
+    ///
+    /// Returns `true` if the peer still has at least one piece we want.
+    pub fn peer_lost_piece(&mut self, connection_id: ConnectionId, index: usize) -> bool {
+        let Some(peer_pieces) = self.interesting_peer_pieces.get_mut(connection_id) else {
+            return false;
+        };
+        peer_pieces.set(index, false);
+        peer_pieces.any()
+    }
+
     #[inline]
     pub fn mark_complete(&mut self, index: usize) {
         debug_assert!(!self.completed_pieces[index]);
