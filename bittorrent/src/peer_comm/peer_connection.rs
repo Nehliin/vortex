@@ -537,7 +537,9 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             return 0;
         }
         if self.snubbed {
-            return 1;
+            // A snubbed peer only gets a single request at a time. Like libtorrent,
+            // requests that are still inflight count towards it.
+            return usize::from(self.inflight.is_empty());
         }
         // This will work even if we are in a slow start since
         // the window will continue to increase until a timeout is hit
