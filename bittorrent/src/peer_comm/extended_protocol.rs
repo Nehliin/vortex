@@ -49,7 +49,7 @@ pub fn init_extension<'state>(
             Ok(Some(Box::new(metadata)))
         }
         UPLOAD_ONLY => Ok(Some(Box::new(UploadOnlyExtension::new(id)))),
-        LT_DONTHAVE => Ok(Some(Box::new(DontHaveExtension{}))),
+        LT_DONTHAVE => Ok(Some(Box::new(DontHaveExtension {}))),
         _ => Ok(None),
     }
 }
@@ -405,8 +405,11 @@ impl ExtensionProtocol for DontHaveExtension {
             ));
         }
 
-        let held = connection.queued.iter().chain(&connection.inflight).any(|s| s.index == index);
-
+        let held = connection
+            .queued
+            .iter()
+            .chain(&connection.inflight)
+            .any(|s| s.index == index);
 
         let still_interested = torrent_state
             .piece_selector
@@ -419,7 +422,11 @@ impl ExtensionProtocol for DontHaveExtension {
             connection.queued.retain(|s| s.index != index);
         }
 
-        let still_held = connection.queued.iter().chain(&connection.inflight).any(|s| s.index == index);
+        let still_held = connection
+            .queued
+            .iter()
+            .chain(&connection.inflight)
+            .any(|s| s.index == index);
         if held && !still_held {
             torrent_state.deallocate_piece(index, connection.conn_id);
         }

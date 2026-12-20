@@ -7738,12 +7738,19 @@ fn dont_have_survives_hash_failure_interest_recompute() {
         connections[key].extended_extension = true;
 
         connections[key].handle_message(
-            PeerMessage::Extended { id: 0, data: b"d1:md11:lt_donthavei5eee".to_vec().into() },
-            &mut state_ref, &mut pending_disk_operations, scope,
+            PeerMessage::Extended {
+                id: 0,
+                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
         );
         connections[key].handle_message(
             PeerMessage::Have { index: 5 },
-            &mut state_ref, &mut pending_disk_operations, scope,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
         );
 
         // Allocate piece 5 to this peer so interesting bit flips off
@@ -7752,8 +7759,13 @@ fn dont_have_survives_hash_failure_interest_recompute() {
 
         // Peer sends DontHave(5)
         connections[key].handle_message(
-            PeerMessage::Extended { id: 3, data: (5u32).to_be_bytes().to_vec().into() },
-            &mut state_ref, &mut pending_disk_operations, scope,
+            PeerMessage::Extended {
+                id: 3,
+                data: (5u32).to_be_bytes().to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
         );
 
         // Simulate hash failure: deallocate + recompute interest
