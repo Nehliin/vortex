@@ -33,7 +33,6 @@ pub struct Subpiece {
     pub index: i32,
     pub offset: i32,
     pub size: i32,
-    pub timed_out: bool,
 }
 
 pub struct PieceSelector {
@@ -88,14 +87,18 @@ impl PieceSelector {
         self.downloaded_pieces = completed_pieces;
     }
 
-    // Returns index and if the peer is in endgame mode
-    pub fn next_piece(
+    pub fn next_piece<'a>(
         &mut self,
         connection_id: ConnectionId,
         endgame_mode: &mut bool,
+        excluded: impl IntoIterator<Item = &'a Subpiece>,
     ) -> Option<i32> {
         let interesting_pieces = self.interesting_peer_pieces.get(connection_id)?;
-        let pickable = !self.downloaded_pieces.clone() & interesting_pieces;
+        let mut pickable = !self.downloaded_pieces.clone() & interesting_pieces;
+        // Pieces that are already held
+        for subpiece in excluded {
+            pickable.set(subpiece.index as usize, false);
+        }
         // due to lifetime issues
         let first_pickable = pickable.first_one();
         let unallocated_pickable = !self.allocated_pieces.clone() & pickable;
@@ -327,7 +330,11 @@ pub struct Piece {
     pub last_subpiece_length: i32,
     // Contains the piece data, will be sized as like the average piece size
     pub piece_data: Buffer,
-    pub ref_count: u8,
+    /// Connections the piece is currently allocated to. A connection is in here
+    /// at most once, which makes releasing a piece idempotent per connection.
+    pub holders: SmallVec<[ConnectionId; 5]>,
+    /// Connections that contributed bytes to the piece, used to assign blame
+    /// on hash failures. Unlike `holders` it's never shrunk.
     pub downloaders: SmallVec<[ConnectionId; 5]>,
 }
 
@@ -347,14 +354,14 @@ impl Piece {
             completed_subpieces,
             last_subpiece_length,
             piece_data: piece_view,
-            ref_count: 0,
+            holders: Default::default(),
             downloaders: Default::default(),
         }
     }
 
-    /// Increases the ref count of this piece and returns all remaining subpieces
+    /// Adds `conn_id` as a holder of this piece and returns all remaining subpieces
     /// to download
-    pub fn allocate_remaining_subpieces(&mut self) -> VecDeque<Subpiece> {
+    pub fn allocate_remaining_subpieces(&mut self, conn_id: ConnectionId) -> VecDeque<Subpiece> {
         let mut deque = VecDeque::with_capacity(self.completed_subpieces.len());
         let last_subpiece_index = self.completed_subpieces.len() - 1;
         // Do we need to adjust the piece size of the last subpiece?
@@ -365,7 +372,6 @@ impl Piece {
                 index: self.index,
                 offset: SUBPIECE_SIZE * subpiece_index as i32,
                 size: SUBPIECE_SIZE,
-                timed_out: false,
             });
             last_is_last_index = subpiece_index == last_subpiece_index;
         }
@@ -375,8 +381,19 @@ impl Piece {
             last_subpiece.size = self.last_subpiece_length;
         }
         // TODO should this be done if deque is empty??
-        self.ref_count += 1;
+        debug_assert!(!self.holders.contains(&conn_id));
+        self.holders.push(conn_id);
         deque
+    }
+
+    /// Removes `conn_id` as a holder, returns whether it held the piece
+    pub fn release(&mut self, conn_id: ConnectionId) -> bool {
+        if let Some(pos) = self.holders.iter().position(|holder| *holder == conn_id) {
+            self.holders.swap_remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn into_downloaders_and_buffer(self) -> (SmallVec<[ConnectionId; 5]>, Buffer) {

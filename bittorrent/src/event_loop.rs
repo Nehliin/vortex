@@ -1148,10 +1148,7 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
                 let nothing_queued = peer.queued.is_empty();
                 (bandwitdth_available_for_new_piece || nothing_queued) && !peer.peer_choking
             } {
-                if let Some(next_piece) = torrent_state
-                    .piece_selector
-                    .next_piece(peer_key, &mut peer.endgame)
-                {
+                if let Some(next_piece) = peer.next_piece(&mut torrent_state.piece_selector) {
                     let mut queue = torrent_state.allocate_piece(next_piece, peer.conn_id);
                     let queue_len = queue.len();
                     peer.append_and_fill(&mut queue);

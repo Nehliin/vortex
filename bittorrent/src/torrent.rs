@@ -372,7 +372,11 @@ impl InitializedState {
     pub fn num_allocated(&self) -> usize {
         self.pieces
             .iter()
-            .filter(|piece| piece.as_ref().is_some_and(|piece| piece.ref_count > 0))
+            .filter(|piece| {
+                piece
+                    .as_ref()
+                    .is_some_and(|piece| !piece.holders.is_empty())
+            })
             .count()
     }
 
@@ -476,24 +480,34 @@ impl InitializedState {
         }
     }
 
-    // Allocates a piece and increments the piece ref count
+    // Allocates a piece and adds the connection as one of its holders
     pub fn allocate_piece(&mut self, index: i32, conn_id: ConnectionId) -> VecDeque<Subpiece> {
         log::debug!("Allocating piece: conn_id: {conn_id:?}, index: {index}");
         self.piece_selector.mark_allocated(index, conn_id);
         match &mut self.pieces[index as usize] {
-            Some(allocated_piece) => allocated_piece.allocate_remaining_subpieces(),
+            Some(allocated_piece) => allocated_piece.allocate_remaining_subpieces(conn_id),
             None => {
                 let length = self.piece_selector.piece_len(index);
                 let buffer = self.piece_buffer_pool.get_buffer();
                 let mut piece = Piece::new(index, length, buffer);
-                let subpieces = piece.allocate_remaining_subpieces();
+                let subpieces = piece.allocate_remaining_subpieces(conn_id);
                 self.pieces[index as usize] = Some(piece);
                 subpieces
             }
         }
     }
 
-    // Deallocate a piece
+    /// Whether the piece is currently allocated to `conn_id`
+    #[inline]
+    pub fn holds_piece(&self, index: i32, conn_id: ConnectionId) -> bool {
+        self.pieces[index as usize]
+            .as_ref()
+            .is_some_and(|piece| piece.holders.contains(&conn_id))
+    }
+
+    /// Release `conn_id`'s hold on the piece, freeing it once nobody holds it.
+    /// Releasing a piece the connection doesn't hold is a no-op so this is safe to call
+    /// repeatedly
     pub fn deallocate_piece(&mut self, index: i32, conn_id: ConnectionId) {
         log::debug!("Deallocating piece: conn_id: {conn_id:?}, index: {index}");
         // Mark the piece as interesting again so it can be picked again
@@ -503,10 +517,9 @@ impl InitializedState {
         // The piece might have been mid hashing when a timeout is received
         // (two separate peer) which causes to be completed whilst another peer
         // tried to download it. It's fine
-        if let Some(piece) = self.pieces[index as usize].take_if(|piece| {
-            piece.ref_count = piece.ref_count.saturating_sub(1);
-            piece.ref_count == 0
-        }) {
+        if let Some(piece) = self.pieces[index as usize]
+            .take_if(|piece| piece.release(conn_id) && piece.holders.is_empty())
+        {
             log::debug!("Marked as not allocated: conn_id: {conn_id:?}, index: {index}");
             self.piece_buffer_pool
                 .return_buffer(piece.into_downloaders_and_buffer().1);
