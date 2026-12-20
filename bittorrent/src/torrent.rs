@@ -14,6 +14,7 @@ use crate::{
     event_loop::EventLoop,
     file_store::DiskOpType,
     peer_comm::{extended_protocol::MetadataProgress, peer_protocol::PeerId},
+    resource_limits,
 };
 use crate::{determine_ip::DeterminedIp, file_store::FileStore};
 use crate::{
@@ -33,10 +34,12 @@ use crate::TorrentMetadata;
 
 #[derive(Error, Debug)]
 pub enum Error {
-    #[error("Encountered IO issue: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("Peer provider disconnected")]
     PeerProviderDisconnect,
+    #[error("{0}")]
+    FileDescriptorHeadroomExhausted(String),
 }
 
 pub const CQE_WAIT_TIME_NS: u32 = 150_000_000;
@@ -139,7 +142,10 @@ impl Torrent {
     /// the event loop happens via the mpsc command queue. Torrent events will be sent to the
     /// consumer of the `event_tx` spsc channel.
     ///
-    /// Returns [`Error::Io`] if the io_uring instance could not be created.
+    /// Logs a warning if estimated descriptor headroom is insufficient for the
+    /// ring, configured peers, and spare descriptors, or if inspection fails.
+    /// The check is advisory and does not reserve slots. Actual ring creation
+    /// and I/O failures are returned with their original cause.
     /// Ring memory counts against `RLIMIT_MEMLOCK`, a budget shared by all of
     /// the user's processes, so a client running one ring per torrent can
     /// exhaust it and fail here while the system still has free memory.
@@ -149,6 +155,11 @@ impl Torrent {
         command_rc: Receiver<Command>,
         listener: TcpListener,
     ) -> Result<(), Error> {
+        if let Err(error) =
+            resource_limits::check_file_descriptor_limit(self.state.config.max_connections)
+        {
+            log::warn!("File descriptor headroom check: {error}");
+        }
         let ring: IoUring = IoUring::builder()
             .setup_single_issuer()
             .setup_clamp()
