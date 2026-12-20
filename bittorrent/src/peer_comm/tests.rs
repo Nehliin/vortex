@@ -7378,3 +7378,73 @@ fn disconnect_releases_inflight_pieces_once() {
         assert_eq!(num_holders(&mut state_ref, released_index), Some(1));
     });
 }
+
+// A snubbed peer whose request window is full (possibly with timed out requests
+// that are never answered) must not get a new piece queued up, it would stay
+// allocated to the peer until the next timeout. Healthy peers still get a piece
+// queued ahead so they have something to request once a slot frees up.
+#[test]
+fn snubbed_peer_with_full_request_window_gets_no_new_piece() {
+    let mut download_state = setup_test();
+    let mut event_q = Queue::<TorrentEvent, 512>::new();
+    let (mut event_tx, _event_rx) = event_q.split();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        connections[key].handle_message(
+            PeerMessage::HaveAll,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        // Hack to prevent this from requesting things
+        connections[key].is_interesting = false;
+        connections[key].handle_message(
+            PeerMessage::Unchoke,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].is_interesting = true;
+        let torrent_state = state_ref.state().unwrap();
+        let index = connections[key]
+            .next_piece(&mut torrent_state.piece_selector)
+            .unwrap();
+        let mut subpieces = torrent_state.allocate_piece(index, key);
+        connections[key].append_and_fill(&mut subpieces);
+        assert_eq!(connections[key].inflight.len(), 2);
+        assert!(connections[key].queued.is_empty());
+
+        // Snubbed with the request window filled by the inflight requests
+        connections[key].snubbed = true;
+        connections[key].slow_start = false;
+        connections[key].target_inflight = 1;
+        // Not timed out (again) during this tick
+        connections[key].last_received_subpiece = Some(Instant::now());
+        assert_eq!(connections[key].remaining_request_queue_spots(), 0);
+        tick(
+            &Duration::from_secs(1),
+            &mut connections,
+            &mut state_ref,
+            &mut event_tx,
+        );
+        assert!(connections[key].queued.is_empty());
+        assert_eq!(connections[key].inflight.len(), 2);
+        assert_eq!(state_ref.state().unwrap().num_allocated(), 1);
+
+        // A healthy peer with a full window still gets a piece queued ahead
+        connections[key].snubbed = false;
+        connections[key].last_received_subpiece = Some(Instant::now());
+        tick(
+            &Duration::from_secs(1),
+            &mut connections,
+            &mut state_ref,
+            &mut event_tx,
+        );
+        assert!(!connections[key].queued.is_empty());
+        assert_eq!(state_ref.state().unwrap().num_allocated(), 2);
+    });
+}

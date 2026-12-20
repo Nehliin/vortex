@@ -1146,7 +1146,14 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
                 let bandwitdth_available_for_new_piece =
                     bandwidth > (torrent_state.piece_selector.avg_num_subpieces() as usize / 2);
                 let nothing_queued = peer.queued.is_empty();
-                (bandwitdth_available_for_new_piece || nothing_queued) && !peer.peer_choking
+                // Healthy peers get a piece queued up ahead even if their request window
+                // is full so there is something to request as soon as a slot frees up.
+                // Snubbed peers only get one once a slot is free: their window may be
+                // filled by timed out requests that are never answered and a piece queued
+                // behind those would stay allocated to an unresponsive peer.
+                let may_queue_ahead = !peer.snubbed || bandwidth > 0;
+                (bandwitdth_available_for_new_piece || (nothing_queued && may_queue_ahead))
+                    && !peer.peer_choking
             } {
                 if let Some(next_piece) = peer.next_piece(&mut torrent_state.piece_selector) {
                     let mut queue = torrent_state.allocate_piece(next_piece, peer.conn_id);
