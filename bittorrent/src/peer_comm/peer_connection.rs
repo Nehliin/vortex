@@ -335,7 +335,8 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         let Some(torrent_state) = state_ref.state() else {
             return;
         };
-        self.release_queued_pieces(torrent_state);
+        // Nothing more will arrive so inflight pieces must be released as well
+        self.release_all_pieces(torrent_state);
         // Don't count disconnected peers
         if !self.is_choking {
             torrent_state.num_unchoked -= 1;
