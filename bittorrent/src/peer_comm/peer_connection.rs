@@ -19,7 +19,7 @@ use crate::{
         extended_protocol::{EXTENSIONS, MetadataProgress, UPLOAD_ONLY, init_extension},
         peer_protocol::{PeerId, PeerMessage, PeerMessageDecoder},
     },
-    piece_selector::{DownloadedPiece, SUBPIECE_SIZE, Subpiece},
+    piece_selector::{DownloadedPiece, PieceSelector, SUBPIECE_SIZE, Subpiece},
     torrent::{InitializedState, PeerMetrics, StateRef},
 };
 
@@ -335,7 +335,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         let Some(torrent_state) = state_ref.state() else {
             return;
         };
-        self.release_all_pieces(torrent_state);
+        self.release_queued_pieces(torrent_state);
         // Don't count disconnected peers
         if !self.is_choking {
             torrent_state.num_unchoked -= 1;
@@ -347,21 +347,49 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         }
     }
 
+    /// Release every piece that has queued subpieces and clear the queue.
+    /// Inflight subpieces are kept so late data is still accepted.
+    pub fn release_queued_pieces(&mut self, torrent_state: &mut InitializedState) {
+        Self::release_pieces(self.queued.drain(..), self.conn_id, torrent_state);
+    }
+
+    /// Release every piece this connection holds and forget all requests, both
+    /// queued and inflight. Used when none of the outstanding requests will be
+    /// answered, when disconnecting or being choked (in for non fast ext peers).
     pub fn release_all_pieces(&mut self, torrent_state: &mut InitializedState) {
-        let pieces =
-            self.queued
-                .iter()
-                .map(|subpiece| subpiece.index)
-                .fold(Vec::new(), |mut acc, s| {
-                    if !acc.contains(&s) {
-                        acc.push(s);
-                    }
-                    acc
-                });
-        for piece in pieces {
-            torrent_state.deallocate_piece(piece, self.conn_id);
+        Self::release_pieces(
+            self.queued.drain(..).chain(self.inflight.drain(..)),
+            self.conn_id,
+            torrent_state,
+        );
+    }
+
+    fn release_pieces(
+        subpieces: impl Iterator<Item = Subpiece>,
+        conn_id: ConnectionId,
+        torrent_state: &mut InitializedState,
+    ) {
+        let mut last_index = None;
+        for subpiece in subpieces {
+            // Subpieces of the same piece are usually adjacent so this skips most of
+            // the redundant calls. It's safe to call deallocate_piece multiple times
+            if last_index != Some(subpiece.index) {
+                last_index = Some(subpiece.index);
+                torrent_state.deallocate_piece(subpiece.index, conn_id);
+            }
         }
-        self.queued.clear();
+    }
+
+    /// Pick the next piece to download from this peer.
+    /// Pieces with queued subpieces are excluded as well as the inflight ones.
+    /// This prevents a held piece from being picked again
+    #[inline]
+    pub fn next_piece(&mut self, piece_selector: &mut PieceSelector) -> Option<i32> {
+        piece_selector.next_piece(
+            self.conn_id,
+            &mut self.endgame,
+            self.inflight.iter().chain(self.queued.iter()),
+        )
     }
 
     pub fn optimistically_unchoke(&mut self, torrent_state: &mut InitializedState) {
@@ -599,37 +627,44 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             self.snubbed = true;
             self.slow_start = false;
         }
-        for subpiece in self.inflight.iter_mut().rev() {
-            if !subpiece.timed_out {
-                subpiece.timed_out = true;
-                log::warn!(
-                    "[PeerId {}]: Subpiece timed out: {}, {}",
-                    self.peer_id,
-                    subpiece.index,
-                    subpiece.offset
-                );
-                subpiece.timed_out = true;
-                // Request a new different piece and do it before clearing
-                // the queue so the same piece isn't picked again
-                let maybe_new_piece = torrent_state
-                    .piece_selector
-                    .next_piece(self.conn_id, &mut self.endgame);
-                // Ensure this piece specifically is deallocated
-                // TODO: This can be improved probably
-                torrent_state.deallocate_piece(subpiece.index, self.conn_id);
-                self.release_all_pieces(torrent_state);
-                // Make it possible to request one more piece if this
-                // is the final inflight piece
-                self.target_inflight = 2;
-                if let Some(new_piece) = maybe_new_piece {
-                    let mut subpieces = torrent_state.allocate_piece(new_piece, self.conn_id);
-                    self.append_and_fill(&mut subpieces);
-                }
-                // Update to actual target
-                self.target_inflight = 1;
-                return;
+        // Inflight subpieces of pieces that are no longer held have already been
+        // handled (or the piece was completed elsewhere) so skip those
+        let conn_id = self.conn_id;
+        let timed_out = self
+            .inflight
+            .iter()
+            .rev()
+            .find(|subpiece| torrent_state.holds_piece(subpiece.index, conn_id))
+            .copied();
+        if let Some(timed_out) = timed_out {
+            log::warn!(
+                "[PeerId {}]: Subpiece timed out: {}, {}",
+                self.peer_id,
+                timed_out.index,
+                timed_out.offset
+            );
+            // Request a new different piece and do it before releasing
+            // so the same pieces aren't picked again
+            let maybe_new_piece = self.next_piece(&mut torrent_state.piece_selector);
+            // Release the timed out piece and everything else that's queued
+            torrent_state.deallocate_piece(timed_out.index, self.conn_id);
+            self.release_queued_pieces(torrent_state);
+            // Make it possible to request one more piece if this
+            // is the final inflight piece
+            self.target_inflight = 2;
+            if let Some(new_piece) = maybe_new_piece {
+                let mut subpieces = torrent_state.allocate_piece(new_piece, self.conn_id);
+                self.append_and_fill(&mut subpieces);
             }
+        } else {
+            // No inflight request belongs to a piece this connection still holds (they were
+            // released earlier or completed by another peer) so there is nothing inflight to
+            // time out. The queued pieces must still be released or they stay allocated to an
+            // unresponsive peer whose request window is filled by the stale inflight requests.
+            self.release_queued_pieces(torrent_state);
         }
+        // Update to actual target
+        self.target_inflight = 1;
     }
 
     #[inline]
@@ -668,16 +703,15 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             PeerMessage::Choke => {
                 log::debug!("[Peer: {}] Peer is choking us!", self.peer_id);
                 self.peer_choking = true;
-                // Interpret all sent pieces as rejected
-                if !self.fast_ext {
-                    // Append them to queue so the release_pieces logic can release the inflight
-                    // pieces as well
-                    self.queued.append(&mut self.inflight);
-                    self.inflight.clear();
-                    // TODO handle as reject piece
-                }
                 if let Some(torrent_state) = state_ref.state() {
-                    self.release_all_pieces(torrent_state);
+                    if self.fast_ext {
+                        // Every inflight request will be answered with a piece or a
+                        // reject (BEP 6) so only the queued ones are released
+                        self.release_queued_pieces(torrent_state);
+                    } else {
+                        // Choke implicitly rejects all requests
+                        self.release_all_pieces(torrent_state);
+                    }
                 }
             }
             PeerMessage::Unchoke => {
@@ -687,10 +721,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                     return;
                 }
                 if let Some(torrent_state) = state_ref.state() {
-                    if let Some(piece_idx) = torrent_state
-                        .piece_selector
-                        .next_piece(self.conn_id, &mut self.endgame)
-                    {
+                    if let Some(piece_idx) = self.next_piece(&mut torrent_state.piece_selector) {
                         log::info!("[Peer: {}] Unchoked us, start downloading", self.peer_id);
                         let mut subpieces = torrent_state.allocate_piece(piece_idx, self.conn_id);
                         // TODO: might be more than the peer can handle
@@ -1039,7 +1070,11 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                     ));
                     return;
                 }
-                let mut defer_deallocation = false;
+                // A piece can only be completed by this peer if all of its subpieces are
+                // received so the first reject releases it, along with its queued
+                // subpieces. Rejects of its other inflight subpieces may arrive later but
+                // releasing a piece that isn't held is a no-op.
+                let mut rejected = false;
                 if let Some(i) = self.inflight.iter().position(|q_sub| {
                     q_sub.index == index && q_sub.offset == begin && q_sub.size == length
                 }) {
@@ -1048,7 +1083,8 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                         self.peer_id,
                     );
                     self.inflight.remove(i).unwrap();
-                    defer_deallocation = true;
+                    self.queued.retain(|subpiece| subpiece.index != index);
+                    rejected = true;
                 } else {
                     log::error!(
                         "[PeerId {}]: Subpiece not inflight rejected: {index}, {begin}",
@@ -1056,27 +1092,23 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                     );
                 }
                 // TODO disconnect if receiving a reject for a never requested piece
+                let mut new_piece = None;
                 if self.peer_choking {
                     // Remove from the allowed fast set if it was reported there since it
                     // apparently wasn't allowed fast
                     if let Some(i) = self.allowed_fast_pieces.iter().position(|i| index == *i) {
                         self.allowed_fast_pieces.swap_remove(i);
                     }
-                } else if self.inflight.len() < 2
-                    && self.queued.is_empty()
-                    && let Some(new_index) = torrent_state
-                        .piece_selector
-                        .next_piece(self.conn_id, &mut self.endgame)
-                {
-                    if defer_deallocation {
-                        defer_deallocation = false;
-                        torrent_state.deallocate_piece(index, self.conn_id);
-                    }
+                } else if self.inflight.len() < 2 && self.queued.is_empty() {
+                    // Pick before deallocating so the rejected piece isn't picked again
+                    new_piece = self.next_piece(&mut torrent_state.piece_selector);
+                }
+                if rejected {
+                    torrent_state.deallocate_piece(index, self.conn_id);
+                }
+                if let Some(new_index) = new_piece {
                     let mut subpieces = torrent_state.allocate_piece(new_index, self.conn_id);
                     self.append_and_fill(&mut subpieces);
-                }
-                if defer_deallocation {
-                    torrent_state.deallocate_piece(index, self.conn_id);
                 }
                 self.fill_request_queue();
             }
@@ -1096,7 +1128,6 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                         index,
                         offset: begin,
                         size: length,
-                        timed_out: false,
                     };
                     if !self.outgoing_msgs_buffer.iter().any(|msg| match *msg {
                         PeerMessage::RejectRequest {
