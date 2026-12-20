@@ -7308,3 +7308,73 @@ fn request_timeout_without_held_inflight_releases_queued() {
         assert_eq!(connections[key].target_inflight, 1);
     });
 }
+
+// A disconnecting peer must release the pieces it only has inflight, but not
+// the ones it has already released.
+#[test]
+fn disconnect_releases_inflight_pieces_once() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key_a = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let key_b = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+
+        let torrent_state = state_ref.state().unwrap();
+        let released_index = connections[key_a]
+            .next_piece(&mut torrent_state.piece_selector)
+            .unwrap();
+        let mut subpieces = torrent_state.allocate_piece(released_index, key_a);
+        connections[key_a].append_and_fill(&mut subpieces);
+        let rejected = connections[key_a].inflight[0];
+        // Rejecting one subpiece releases the piece and starts a new one
+        connections[key_a].handle_message(
+            PeerMessage::RejectRequest {
+                index: rejected.index,
+                begin: rejected.offset,
+                length: rejected.size,
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        let held_index = connections[key_a]
+            .inflight
+            .iter()
+            .find(|s| s.index != released_index)
+            .unwrap()
+            .index;
+        assert!(connections[key_a].queued.is_empty());
+        assert_eq!(num_holders(&mut state_ref, held_index), Some(1));
+
+        let torrent_state = state_ref.state().unwrap();
+        let mut subpieces = torrent_state.allocate_piece(released_index, key_b);
+        connections[key_b].append_and_fill(&mut subpieces);
+
+        connections[key_a].on_disconnect(&mut state_ref);
+
+        let torrent_state = state_ref.state().unwrap();
+        assert!(
+            !torrent_state
+                .piece_selector
+                .is_allocated(held_index as usize)
+        );
+        assert_eq!(num_holders(&mut state_ref, held_index), None);
+        // Peer B's allocation is untouched
+        assert_eq!(num_holders(&mut state_ref, released_index), Some(1));
+    });
+}
