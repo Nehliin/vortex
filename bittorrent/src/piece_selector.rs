@@ -49,6 +49,7 @@ pub struct PieceSelector {
     // have it. If a peer requests a piece it is also turned off here to prevent it being
     // picked again. TODO: feels fragile
     interesting_peer_pieces: SecondaryMap<ConnectionId, BitBox<u8, Msb0>>,
+    peer_has_pieces: SecondaryMap<ConnectionId, BitBox<u8, Msb0>>,
     last_piece_length: u32,
     piece_length: u32,
     rng_gen: SmallRng,
@@ -74,6 +75,7 @@ impl PieceSelector {
             last_piece_length: last_piece_length as u32,
             piece_length: piece_length as u32,
             interesting_peer_pieces: Default::default(),
+            peer_has_pieces: Default::default(),
             #[cfg(not(test))]
             rng_gen: rand::make_rng(),
             #[cfg(test)]
@@ -160,10 +162,11 @@ impl PieceSelector {
         peer_pieces: BitBox<u8, Msb0>,
     ) -> bool {
         let not_completed = !self.downloaded_pieces.clone();
-        let interesting_pieces = peer_pieces & not_completed;
+        let interesting_pieces = peer_pieces.clone() & not_completed;
         let is_interesting = interesting_pieces.any();
         self.interesting_peer_pieces
             .insert(connection_id, interesting_pieces);
+        self.peer_has_pieces.insert(connection_id, peer_pieces);
         is_interesting
     }
 
@@ -173,7 +176,13 @@ impl PieceSelector {
         connection_id: ConnectionId,
         piece_index: usize,
     ) -> bool {
-        let is_interesting = !self.downloaded_pieces[piece_index];
+        let peer_has_piece = self
+            .peer_has_pieces
+            .get(connection_id)
+            .map(|bits| bits[piece_index])
+            .unwrap_or(false);
+
+        let is_interesting = !self.downloaded_pieces[piece_index] && peer_has_piece;
         let entry = self
             .interesting_peer_pieces
             .entry(connection_id)
@@ -195,6 +204,34 @@ impl PieceSelector {
         connection_id: ConnectionId,
     ) -> Option<&BitBox<u8, Msb0>> {
         self.interesting_peer_pieces.get(connection_id)
+    }
+
+    /// Record that a peer advertised having `piece_index` (Have message),
+    /// then recompute interest. Creates the peer's bitbox on first call.
+    pub fn peer_gained_piece(&mut self, connection_id: ConnectionId, piece_index: usize) -> bool {
+        let num_pieces = self.downloaded_pieces.len();
+        if !self.peer_has_pieces.contains_key(connection_id) {
+            let bits: BitBox<u8, Msb0> = BitVec::repeat(false, num_pieces).into();
+            self.peer_has_pieces.insert(connection_id, bits);
+        }
+        self.peer_has_pieces[connection_id].set(piece_index, true);
+        self.update_peer_piece_intrest(connection_id, piece_index)
+    }
+
+    /// Flip a peer's "interesting pieces" bitfield to reflect that the peer
+    /// no longer has `index`.
+    ///
+    /// Returns `true` if the peer still has at least one piece we want.
+    pub fn peer_lost_piece(&mut self, connection_id: ConnectionId, index: usize) -> bool {
+        if let Some(has) = self.peer_has_pieces.get_mut(connection_id) {
+            has.set(index, false);
+        }
+
+        let Some(peer_pieces) = self.interesting_peer_pieces.get_mut(connection_id) else {
+            return false;
+        };
+        peer_pieces.set(index, false);
+        peer_pieces.any()
     }
 
     #[inline]
