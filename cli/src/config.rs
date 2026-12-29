@@ -4,6 +4,8 @@ use std::{fs, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+const LEGACY_DEFAULT_CONFIG: &str = include_str!("../legacy/config-v0.3.0.toml");
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct VortexConfig {
     #[serde(default)]
@@ -77,6 +79,18 @@ pub fn load_or_create_config(
 
     if config_path.exists() {
         let contents = fs::read_to_string(&config_path)?;
+
+        if contents == LEGACY_DEFAULT_CONFIG {
+            // Never edited, so none of the values are deliberate choices by the user.
+            if let Err(err) = fs::write(&config_path, create_default_config_content()) {
+                eprintln!(
+                    "Failed updating default config file at: {}, {err}",
+                    config_path.display()
+                );
+            }
+            return Ok(VortexConfig::default());
+        }
+
         let config: VortexConfig = toml::from_str(&contents)?;
         Ok(config)
     } else {
@@ -142,5 +156,31 @@ pub fn resolve_paths(config: &VortexConfig) -> ResolvedPaths {
             .dht_cache
             .clone()
             .unwrap_or_else(get_default_dht_cache_path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_unmodified_legacy_config_is_replaced() {
+        let path = std::env::temp_dir().join(format!("vortex-config-{}.toml", std::process::id()));
+
+        fs::write(&path, LEGACY_DEFAULT_CONFIG).unwrap();
+        let upgraded = load_or_create_config(Some(path.clone())).unwrap();
+        let upgraded_contents = fs::read_to_string(&path).unwrap();
+
+        let edited = LEGACY_DEFAULT_CONFIG.replace("# port = 6881", "port = 6881");
+        fs::write(&path, &edited).unwrap();
+        let kept = load_or_create_config(Some(path.clone())).unwrap();
+        let kept_contents = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(upgraded.bittorrent.completion_event_want, 1);
+        assert_eq!(upgraded_contents, create_default_config_content());
+        assert_eq!(kept.port, Some(6881));
+        assert_eq!(kept.bittorrent.completion_event_want, 32);
+        assert_eq!(kept_contents, edited);
     }
 }

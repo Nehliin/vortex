@@ -18,41 +18,44 @@
 # dht_cache = "/path/to/dht_cache"
 
 [bittorrent]
+# Uncomment a setting to override it. The values shown are the defaults
+
 # Maximum concurrent peer connections
-max_connections = 128
+# max_connections = 128
 
 # Maximum outstanding piece requests
-max_reported_outstanding_requests = 512
+# max_reported_outstanding_requests = 512
 
 # Maximum number of unchoked peers
-max_unchoked = 8
+# max_unchoked = 8
 
 # Ticks before recalculating unchoked peers
-num_ticks_before_unchoke_recalc = 15
+# num_ticks_before_unchoke_recalc = 15
 
 # Ticks before recalculating optimistic unchoke
-num_ticks_before_optimistic_unchoke_recalc = 30
+# num_ticks_before_optimistic_unchoke_recalc = 30
 
 # Piece quota for seeding
-seeding_piece_quota = 20
+# seeding_piece_quota = 20
 
 # io-uring completion queue size
-cq_size = 4096
+# cq_size = 4096
 
 # io-uring submission queue size
-sq_size = 4096
+# sq_size = 4096
 
-# Minimum completion events to wait for
-completion_event_want = 32
+# Minimum completion events to wait for. Higher values batch more work per wakeup
+# but add latency when there are few peers
+# completion_event_want = 1
 
 # Network read buffer size in bytes
-network_read_buffer_size = 32768
+# network_read_buffer_size = 32768
 
 # Network write buffer size in bytes
-network_write_buffer_size = 20480
+# network_write_buffer_size = 20480
 
 # Write buffer pool size
-write_buffer_pool_size = 128
+# write_buffer_pool_size = 128
 
 # Read buffer pool size
-read_buffer_pool_size = 512
+# read_buffer_pool_size = 512
