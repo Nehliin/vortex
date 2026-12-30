@@ -27,7 +27,7 @@ use crate::{
     file_store::DiskOp,
     io::{BackloggedSubmissionQueue, Io, SubmissionQueue},
     peer_comm::peer_connection::{DisconnectReason, PeerConnection},
-    piece_selector::{self, SUBPIECE_SIZE},
+    piece_selector,
     torrent::{CQE_WAIT_TIME_NS, Command, Error, PeerMetrics, State, StateRef, TorrentEvent},
 };
 
@@ -81,11 +81,13 @@ pub enum EventType {
     DiskRead {
         // Peer that requested the piece
         connection_idx: ConnectionId,
-        // Full piece data
+        // The requested data, starts at the beginning of the buffer
         data: Rc<Buffer>,
         piece_idx: i32,
         // Offset inside piece
         piece_offset: i32,
+        // Requested length
+        length: usize,
         #[cfg(feature = "metrics")]
         scheduled: Instant,
     },
@@ -300,18 +302,25 @@ fn event_error_handler<'state, Q: SubmissionQueue>(
                     }
                     EventType::DiskWrite {
                         data, piece_idx, ..
-                    }
-                    | EventType::DiskRead {
-                        data, piece_idx, ..
                     } => {
-                        log::error!(
-                            "{err_str} - Failed to write or read piece_idx to/from disk: {piece_idx}"
-                        );
+                        log::error!("{err_str} - Failed to write piece_idx to disk: {piece_idx}");
                         let state = state_ref
                             .state()
                             .expect("must have initialized state before starting disk io");
                         if let Ok(buffer) = Rc::try_unwrap(data) {
                             state.piece_buffer_pool.return_buffer(buffer);
+                        }
+                        io.inflight_disk_ops -= 1;
+                    }
+                    EventType::DiskRead {
+                        data, piece_idx, ..
+                    } => {
+                        log::error!("{err_str} - Failed to read piece_idx from disk: {piece_idx}");
+                        let state = state_ref
+                            .state()
+                            .expect("must have initialized state before starting disk io");
+                        if let Ok(buffer) = Rc::try_unwrap(data) {
+                            state.disk_read_pool.return_buffer(buffer);
                         }
                         io.inflight_disk_ops -= 1;
                     }
@@ -834,6 +843,7 @@ impl<'scope, 'state: 'scope> EventLoop {
                 piece_idx,
                 connection_idx,
                 piece_offset,
+                length,
                 #[cfg(feature = "metrics")]
                 scheduled,
             } => {
@@ -851,18 +861,15 @@ impl<'scope, 'state: 'scope> EventLoop {
                     // The connection may have been closed inbetween the read being scheduled
                     // and it completing. That's fine
                     if let Some(connection) = connection_manager.established_mut(connection_idx) {
-                        let start_idx = piece_offset as usize;
-                        let piece_len = torrent_state.piece_selector.piece_len(piece_idx) as usize;
-                        let end_idx = (start_idx + SUBPIECE_SIZE as usize).min(piece_len);
                         connection.send_piece(
                             piece_idx,
                             piece_offset,
-                            // TODO: avoid this copy by caching the piece buffer and make the Piece message
+                            // TODO: avoid this copy by making the Piece message
                             // take an enum of either Buffer or Bytes?
-                            Bytes::copy_from_slice(&buffer.raw_slice()[start_idx..end_idx]),
+                            Bytes::copy_from_slice(&buffer.raw_slice()[..length]),
                         );
                     }
-                    torrent_state.piece_buffer_pool.return_buffer(buffer);
+                    torrent_state.disk_read_pool.return_buffer(buffer);
                 }
                 io.inflight_disk_ops -= 1;
             }
@@ -1177,9 +1184,12 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
 #[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
-    use crate::peer_comm::peer_protocol::{HANDSHAKE_SIZE, parse_handshake, write_handshake};
+    use crate::peer_comm::peer_protocol::{
+        HANDSHAKE_SIZE, PeerMessage, PeerMessageDecoder, parse_handshake, write_handshake,
+    };
     use crate::peer_protocol::PeerId;
-    use crate::test_utils::setup_test;
+    use crate::piece_selector::SUBPIECE_SIZE;
+    use crate::test_utils::{setup_seeding_test, setup_test};
     use crate::torrent::{Command, Config};
     use heapless::spsc::Queue;
     use io_uring::IoUring;
@@ -1269,6 +1279,105 @@ mod tests {
     // fn invalid_handshake() {
     //     todo!()
     // }
+
+    // Peers should receive exactly the data they requested
+    #[test]
+    fn requested_data_is_sent_to_peer() {
+        use std::io::{Read, Write};
+
+        let (command_tx, command_rc) = std::sync::mpsc::sync_channel(64);
+        let mut event_q = Queue::<TorrentEvent, 512>::new();
+        let (event_tx, mut event_rx) = event_q.split();
+        let (info_hash_tx, info_hash_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut seeding_state = setup_seeding_test();
+                info_hash_tx.send(seeding_state.info_hash).unwrap();
+                let ring = IoUring::builder()
+                    .setup_single_issuer()
+                    .setup_defer_taskrun()
+                    .build(256)
+                    .unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                EventLoop::new()
+                    .run(ring, &mut seeding_state, event_tx, command_rc, listener)
+                    .unwrap();
+            });
+            let info_hash = info_hash_rx.recv().unwrap();
+            let port = loop {
+                if let Some(TorrentEvent::Running { port }) = event_rx.dequeue() {
+                    break port;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+
+            // Run separately so the event loop is always stopped, even if this panics
+            let peer = s.spawn(move || {
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let requests = [
+                    // Overlaps all three files
+                    (0, 0, SUBPIECE_SIZE),
+                    (0, SUBPIECE_SIZE, SUBPIECE_SIZE),
+                    // Shorter than a subpiece
+                    (0, 0, 100),
+                    (0, SUBPIECE_SIZE, 1),
+                ];
+                let mut outgoing = Vec::new();
+                write_handshake(PeerId::generate(), info_hash, &mut outgoing);
+                PeerMessage::HaveNone.encode(&mut outgoing);
+                PeerMessage::Interested.encode(&mut outgoing);
+                for (index, begin, length) in requests {
+                    PeerMessage::Request {
+                        index,
+                        begin,
+                        length,
+                    }
+                    .encode(&mut outgoing);
+                }
+                stream.write_all(&outgoing).unwrap();
+
+                let mut handshake = [0; HANDSHAKE_SIZE];
+                stream.read_exact(&mut handshake).unwrap();
+                let mut decoder = PeerMessageDecoder::new(1 << 16);
+                let mut received = Vec::new();
+                let mut buf = [0; 1 << 14];
+                while received.len() < requests.len() {
+                    let len = stream.read(&mut buf).unwrap();
+                    assert_ne!(
+                        len, 0,
+                        "Connection closed before all requests were answered"
+                    );
+                    decoder.append_data(&buf[..len]);
+                    for message in decoder.by_ref() {
+                        if let PeerMessage::Piece { index, begin, data } = message.unwrap() {
+                            received.push((index, begin, data));
+                        }
+                    }
+                }
+
+                // Content of the files in setup_seeding_test
+                let mut first_piece = vec![3; (SUBPIECE_SIZE * 2) as usize];
+                first_piece[..64].fill(1);
+                first_piece[64..164].fill(2);
+                for (index, begin, length) in requests {
+                    let expected = &first_piece[begin as usize..(begin + length) as usize];
+                    assert!(
+                        received
+                            .iter()
+                            .any(|(i, b, data)| *i == index && *b == begin && data == expected),
+                        "Missing or incorrect response, begin: {begin}, length: {length}"
+                    );
+                }
+            });
+            let result = peer.join();
+            command_tx.send(Command::Stop).unwrap();
+            result.unwrap();
+        });
+    }
 
     // Tests that a peer can successfully connect to our listener
     #[test]

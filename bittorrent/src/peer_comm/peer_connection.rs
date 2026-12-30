@@ -1023,16 +1023,16 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                                 return false;
                             }
                             assert!(torrent_state.pieces[index as usize].is_none());
-                            // TODO: cache the entire piece and store it with some TTL
-                            // to avoid reading the entire piece for each subpiece request
-                            let data = torrent_state.piece_buffer_pool.get_buffer();
-                            torrent_state.file_store.queue_piece_disk_operation(
+                            let buffer = torrent_state.disk_read_pool.get_buffer();
+                            torrent_state.file_store.queue_disk_operation(
                                 index,
-                                data,
-                                piece_len as usize,
+                                begin,
+                                length as usize,
+                                buffer,
                                 DiskOpType::Read {
                                     connection_idx: self.conn_id,
                                     piece_offset: begin,
+                                    length: length as usize,
                                 },
                                 pending_disk_operations,
                             );
