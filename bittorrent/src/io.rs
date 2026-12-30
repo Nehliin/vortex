@@ -334,6 +334,7 @@ impl<Q: SubmissionQueue> Io<Q> {
             DiskOpType::Read {
                 connection_idx,
                 piece_offset,
+                length,
             } => {
                 let read_ptr = unsafe {
                     disk_op
@@ -349,6 +350,7 @@ impl<Q: SubmissionQueue> Io<Q> {
                         piece_idx: disk_op.piece_idx,
                         connection_idx,
                         piece_offset,
+                        length,
                         #[cfg(feature = "metrics")]
                         scheduled: std::time::Instant::now(),
                     },

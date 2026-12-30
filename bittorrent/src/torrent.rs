@@ -343,6 +343,8 @@ pub struct InitializedState {
     pub pieces: Vec<Option<Piece>>,
     pub file_store: FileStore,
     pub piece_buffer_pool: BufferPool,
+    /// Subpiece sized buffers used when reading requested data from disk
+    pub disk_read_pool: BufferPool,
     pub is_complete: bool,
 }
 
@@ -364,6 +366,7 @@ impl InitializedState {
             pieces,
             is_complete: false,
             piece_buffer_pool: BufferPool::new("pieces", 256, metadata.piece_length as usize),
+            disk_read_pool: BufferPool::new("disk_read", 64, SUBPIECE_SIZE as usize),
             file_store: FileStore::new(root, metadata)?,
         })
     }
@@ -451,10 +454,11 @@ impl InitializedState {
                         connection.increment_trust();
                     }
                 }
-                self.file_store.queue_piece_disk_operation(
+                self.file_store.queue_disk_operation(
                     completed_piece.index as i32,
-                    completed_piece.buffer,
+                    0,
                     piece_len as usize,
+                    completed_piece.buffer,
                     DiskOpType::Write,
                     pending_disk_operations,
                 );
@@ -696,6 +700,7 @@ impl InitializedState {
 impl Drop for InitializedState {
     fn drop(&mut self) {
         self.piece_buffer_pool.stop_tracking();
+        self.disk_read_pool.stop_tracking();
     }
 }
 

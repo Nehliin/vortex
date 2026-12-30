@@ -144,10 +144,11 @@ pub enum DiskOpType {
     Read {
         // Connection that triggered the read
         connection_idx: ConnectionId,
-        // Offset in the piece we want to read
-        // this is only used to propagate the information
-        // to the event so the correct subpiece can be returned
+        // Offset in the piece we want to read and the total length of the read
+        // (across all files). These are only used to propagate the information
+        // to the event so the correct data can be returned
         piece_offset: i32,
+        length: usize,
     },
 }
 
@@ -156,6 +157,7 @@ pub struct DiskOp {
     pub fd: RawFd,
     pub piece_idx: i32,
     pub file_offset: usize,
+    // Relative to the start of the read/written range, NOT the start of the piece
     pub buffer_offset: usize,
     // write/read length
     pub operation_len: usize,
@@ -239,27 +241,31 @@ impl FileStore {
         new_impl(root.as_ref(), torrent_info)
     }
 
-    pub fn queue_piece_disk_operation(
+    /// Queue a read or write of `length` bytes at `piece_offset` inside the piece, one operation
+    /// per file that overlaps with the range. The data always starts at the beginning of `buffer`.
+    pub fn queue_disk_operation(
         &self,
         index: i32,
-        data: Buffer,
-        piece_len: usize,
+        piece_offset: i32,
+        length: usize,
+        buffer: Buffer,
         op_type: DiskOpType,
         // This is provided here as an argument to make State
         // which contains FileStore Send. That makes the lib easier to
         // use when writing applications
         pending_disk_operations: &mut Vec<DiskOp>,
     ) {
+        // The kernel accesses the buffer via a raw pointer
+        assert!(length <= buffer.raw_slice().len());
         let files = self
             .files
             .iter()
             .filter(|file| file.start_piece <= index && index <= file.end_piece);
         // Take offset into account when calculating impacted files
-        let mut piece_cursor: usize = match op_type {
-            DiskOpType::Write => 0,
-            DiskOpType::Read { piece_offset, .. } => piece_offset as usize,
-        };
-        let buffer = Rc::new(data);
+        let piece_start = piece_offset as usize;
+        let piece_end = piece_start + length;
+        let mut piece_cursor = piece_start;
+        let buffer = Rc::new(buffer);
         for file in files {
             // Where in the _file_ does the piece start
             let file_index = (index - file.start_piece) as i64;
@@ -277,24 +283,24 @@ impl FileStore {
                 continue;
             }
             let max_possible_operation_length =
-                (file.file_handle.len() - current_file_cursor).min(piece_len - piece_cursor);
+                (file.file_handle.len() - current_file_cursor).min(piece_end - piece_cursor);
             pending_disk_operations.push(DiskOp {
                 fd: file.file_handle.as_fd(),
                 piece_idx: index,
                 file_offset: current_file_cursor,
-                buffer_offset: piece_cursor,
+                buffer_offset: piece_cursor - piece_start,
                 operation_len: max_possible_operation_length,
                 op_type,
                 buffer: buffer.clone(),
             });
             piece_cursor += max_possible_operation_length;
-            // Break early if we've written the entire piece
-            if piece_cursor >= piece_len {
+            // Break early if we've covered the entire range
+            if piece_cursor >= piece_end {
                 break;
             }
         }
-        // Must have written all data
-        debug_assert_eq!(piece_cursor, piece_len);
+        // Must have covered all data
+        debug_assert_eq!(piece_cursor, piece_end);
     }
 
     /// Synchronously check if a piece exists and has the correct hash.
@@ -539,40 +545,70 @@ mod tests {
         buffer
     }
 
+    fn verified_write(
+        file_store: &FileStore,
+        piece_index: i32,
+        piece_offset: i32,
+        data: &[u8],
+    ) -> Vec<DiskOp> {
+        let mut pending_ops = Vec::new();
+        file_store.queue_disk_operation(
+            piece_index,
+            piece_offset,
+            data.len(),
+            create_buffer_with_data(data),
+            DiskOpType::Write,
+            &mut pending_ops,
+        );
+        verify_disk_operations(file_store, piece_index, data.len(), &pending_ops);
+        pending_ops
+    }
+
+    fn verified_read(
+        file_store: &FileStore,
+        piece_index: i32,
+        piece_offset: i32,
+        length: usize,
+    ) -> Vec<DiskOp> {
+        let mut pending_ops = Vec::new();
+        file_store.queue_disk_operation(
+            piece_index,
+            piece_offset,
+            length,
+            create_buffer_with_data(&vec![0; length]),
+            DiskOpType::Read {
+                connection_idx: ConnectionId::null(),
+                piece_offset,
+                length,
+            },
+            &mut pending_ops,
+        );
+        verify_disk_operations(file_store, piece_index, length, &pending_ops);
+        pending_ops
+    }
+
     fn verify_disk_operations(
         file_store: &FileStore,
         piece_index: i32,
-        piece_data: &[u8],
-        op_type: DiskOpType,
-    ) -> Vec<DiskOp> {
-        let mut pending_ops = Vec::new();
-        let buffer = create_buffer_with_data(piece_data);
-
-        file_store.queue_piece_disk_operation(
-            piece_index,
-            buffer,
-            piece_data.len(),
-            op_type,
-            &mut pending_ops,
-        );
-
+        length: usize,
+        pending_ops: &[DiskOp],
+    ) {
         // Verify basic properties
         assert!(
             !pending_ops.is_empty(),
             "Should create at least one disk operation"
         );
 
-        // Verify total operation length matches piece length
+        // Verify total operation length matches the requested length
         let total_op_len: usize = pending_ops.iter().map(|op| op.operation_len).sum();
         assert_eq!(
-            total_op_len,
-            piece_data.len(),
-            "Total operation length should equal piece length"
+            total_op_len, length,
+            "Total operation length should equal the requested length"
         );
 
         // Verify buffer offsets are contiguous and cover the entire buffer
         let mut expected_buffer_offset = 0;
-        for op in &pending_ops {
+        for op in pending_ops {
             assert_eq!(
                 op.buffer_offset, expected_buffer_offset,
                 "Buffer offsets should be contiguous"
@@ -581,14 +617,13 @@ mod tests {
                 op.piece_idx, piece_index,
                 "All ops should have correct piece index"
             );
-            matches!(op.op_type, ref expected_type if std::mem::discriminant(expected_type) == std::mem::discriminant(&op_type));
             expected_buffer_offset += op.operation_len;
         }
 
         // Verify file offsets are valid and within bounds
         // Group operations by file descriptor to check contiguity per file
         let mut ops_by_fd: HashMap<RawFd, Vec<&DiskOp>> = HashMap::new();
-        for op in &pending_ops {
+        for op in pending_ops {
             ops_by_fd.entry(op.fd).or_default().push(op);
         }
 
@@ -630,37 +665,53 @@ mod tests {
                 }
             }
         }
-
-        pending_ops
     }
 
-    // Execute disk operations manually for testing
-    fn execute_disk_ops(disk_ops: &[DiskOp]) {
+    // Execute disk operations manually for testing. Returns the data that would
+    // end up in the buffer for reads.
+    fn execute_disk_ops(disk_ops: &[DiskOp]) -> Vec<u8> {
         use std::os::unix::fs::FileExt;
+        let mut read_data = Vec::new();
         for op in disk_ops {
             let file = unsafe { std::fs::File::from_raw_fd(op.fd) };
-            let data_slice =
-                &op.buffer.raw_slice()[op.buffer_offset..op.buffer_offset + op.operation_len];
+            let buffer_range = op.buffer_offset..op.buffer_offset + op.operation_len;
 
             match op.op_type {
                 DiskOpType::Write => {
-                    file.write_all_at(data_slice, op.file_offset as u64)
+                    file.write_all_at(&op.buffer.raw_slice()[buffer_range], op.file_offset as u64)
                         .expect("Write should succeed");
                 }
-                DiskOpType::Read { .. } => {
-                    // For reads, we'd need to write into the buffer, but we're mainly testing write logic
-                    // So we'll skip actual read execution in tests
+                DiskOpType::Read { length, .. } => {
+                    read_data.resize(length, 0);
+                    file.read_exact_at(&mut read_data[buffer_range], op.file_offset as u64)
+                        .expect("Read should succeed");
                 }
             }
             // Don't drop the file - it would close the fd which we don't own
             std::mem::forget(file);
+        }
+        read_data
+    }
+
+    fn assert_files_on_disk(root: &Path, files: &HashMap<String, Vec<u8>>) {
+        for (path, expected_data) in files {
+            let written_data = std::fs::read(root.join(path)).unwrap();
+            assert_eq!(
+                written_data.len(),
+                expected_data.len(),
+                "File {path} has wrong length"
+            );
+            assert_eq!(
+                &written_data, expected_data,
+                "File {path} has wrong content"
+            );
         }
     }
 
     fn test_multifile(
         torrent_name: &str,
         piece_len: usize,
-        _subpiece_size: usize,
+        subpiece_size: usize,
         file_data: HashMap<String, Vec<u8>>,
     ) {
         let torrent_tmp_dir = TempDir::new(&format!("{torrent_name}_torrent"));
@@ -683,7 +734,7 @@ mod tests {
             }]
         });
 
-        let mut all_data: Vec<_> = files
+        let all_data: Vec<_> = files
             .iter()
             .flat_map(|file| file_data.get(file.path.to_str().unwrap()).unwrap())
             .copied()
@@ -691,63 +742,38 @@ mod tests {
         let download_tmp_dir_path = download_tmp_dir.path.clone();
         let file_store = FileStore::new(&download_tmp_dir_path, &torrent_info).unwrap();
 
-        // Test Write operations
-        let mut write_data = all_data.clone();
-        for (index, _piece_hash) in torrent_info.pieces.iter().enumerate() {
-            let current_piece_len = piece_len.min(write_data.len());
-            let (piece, remainder) = write_data.split_at(current_piece_len);
-            let piece = piece.to_vec();
-
-            // Verify write operations are created correctly
-            let disk_ops =
-                verify_disk_operations(&file_store, index as i32, &piece, DiskOpType::Write);
-
-            // Execute the write operations
-            execute_disk_ops(&disk_ops);
-
-            write_data = remainder.to_vec();
+        // Write entire pieces
+        for (index, piece) in all_data.chunks(piece_len).enumerate() {
+            execute_disk_ops(&verified_write(&file_store, index as i32, 0, piece));
         }
-        assert!(write_data.is_empty());
+        assert_files_on_disk(&download_tmp_dir.path.join(&torrent_info.name), &file_data);
 
-        // Verify file contents match expected data
-        for file in files.iter() {
-            let path = file.path.to_str().unwrap();
-            let written_data =
-                std::fs::read(download_tmp_dir.path.join(&torrent_info.name).join(path)).unwrap();
-            let expected_data = file_data.get(path).unwrap();
-            assert_eq!(
-                written_data.len(),
-                expected_data.len(),
-                "File {} has wrong length",
-                path
-            );
-            assert_eq!(
-                &written_data, expected_data,
-                "File {} has wrong content",
-                path
-            );
+        // Write one subpiece at a time to an empty directory. In reverse, since
+        // they may arrive in any order
+        let subpiece_tmp_dir = TempDir::new(&format!("{torrent_name}_subpiece_download_dir"));
+        let file_store = FileStore::new(&subpiece_tmp_dir.path, &torrent_info).unwrap();
+        let subpieces: Vec<_> = all_data
+            .chunks(piece_len)
+            .enumerate()
+            .flat_map(|(index, piece)| {
+                piece
+                    .chunks(subpiece_size)
+                    .enumerate()
+                    .map(move |(i, data)| (index as i32, (i * subpiece_size) as i32, data))
+            })
+            .collect();
+        for (index, offset, data) in subpieces.iter().rev() {
+            execute_disk_ops(&verified_write(&file_store, *index, *offset, data));
         }
+        assert_files_on_disk(&subpiece_tmp_dir.path.join(&torrent_info.name), &file_data);
 
-        // Test Read operations
-        for (index, _piece_hash) in torrent_info.pieces.iter().enumerate() {
-            let current_piece_len = piece_len.min(all_data.len());
-            let (piece, remainder) = all_data.split_at(current_piece_len);
-            let piece = piece.to_vec();
-
-            // Verify read operations are created correctly
-            verify_disk_operations(
-                &file_store,
-                index as i32,
-                &piece,
-                DiskOpType::Read {
-                    connection_idx: ConnectionId::null(),
-                    piece_offset: 0,
-                },
-            );
-
-            all_data = remainder.to_vec();
+        // Read them back, both in full and only the first part of it
+        for (index, offset, data) in subpieces {
+            for length in [data.len(), data.len().div_ceil(2)] {
+                let disk_ops = verified_read(&file_store, index, offset, length);
+                assert_eq!(execute_disk_ops(&disk_ops), data[..length]);
+            }
         }
-        assert!(all_data.is_empty());
     }
 
     #[test]
@@ -935,8 +961,7 @@ mod tests {
             let piece_data = vec![1_u8; current_piece_len];
 
             // Should create valid disk operations
-            let disk_ops =
-                verify_disk_operations(&file_store, piece_idx, &piece_data, DiskOpType::Write);
+            let disk_ops = verified_write(&file_store, piece_idx, 0, &piece_data);
             assert!(
                 !disk_ops.is_empty(),
                 "Should create disk operations for valid piece index {}",
