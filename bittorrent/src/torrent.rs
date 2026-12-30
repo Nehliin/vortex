@@ -475,7 +475,21 @@ impl InitializedState {
                     }
                 }
                 self.piece_selector
-                    .mark_not_allocated(completed_piece.index as i32, completed_piece.conn_id);
+                    .mark_not_allocated(completed_piece.index as i32);
+                // The piece is up for download again so it's interesting for every peer
+                // that has it, not only the one that completed it. Other peers might have
+                // downloaded it at the same time (endgame) or announced it since then
+                for (conn_id, peer) in connections
+                    .iter_established_mut()
+                    .filter(|(_, peer)| peer.pending_disconnect.is_none())
+                {
+                    let is_interesting = self
+                        .piece_selector
+                        .update_peer_piece_intrest(conn_id, completed_piece.index);
+                    if is_interesting && !peer.is_interesting {
+                        peer.interested();
+                    }
+                }
             }
         }
     }
@@ -523,7 +537,7 @@ impl InitializedState {
             log::debug!("Marked as not allocated: conn_id: {conn_id:?}, index: {index}");
             self.piece_buffer_pool
                 .return_buffer(piece.into_downloaders_and_buffer().1);
-            self.piece_selector.mark_not_allocated(index, conn_id);
+            self.piece_selector.mark_not_allocated(index);
         }
     }
 
