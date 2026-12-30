@@ -699,7 +699,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         index >= 0
             && index < num_pieces as i32
             && begin.is_multiple_of(SUBPIECE_SIZE as u32)
-            && (0..=SUBPIECE_SIZE).contains(&length)
+            && (1..=SUBPIECE_SIZE).contains(&length)
             && begin + length as u32 <= piece_len
     }
 
