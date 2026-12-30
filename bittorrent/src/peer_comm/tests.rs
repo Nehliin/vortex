@@ -6681,6 +6681,143 @@ fn hash_failure_with_multiple_downloaders_penalizes_without_disconnecting() {
     });
 }
 
+/// In endgame several peers download the same piece. If the one that finishes it
+/// sent corrupt data the others must be able to provide it instead, otherwise the
+/// download can get stuck even though connected peers have the piece.
+#[test]
+fn hash_failure_makes_piece_pickable_from_peers_that_lost_the_race() {
+    let mut download_state = setup_test();
+    let mut event_q = Queue::<TorrentEvent, 512>::new();
+    let (mut event_tx, _event_rx) = event_q.split();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let index = 5;
+        // Both peers can only provide this piece
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+            connections[key].handle_message(
+                PeerMessage::Have { index },
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+            connections[key].peer_choking = false;
+            keys.push(key);
+        }
+        for key in &keys {
+            let mut subpieces = state_ref.state().unwrap().allocate_piece(index, *key);
+            connections[*key].append_and_fill(&mut subpieces);
+        }
+
+        // The first peer completes the piece with corrupt data (the torrent is all
+        // `3`s) and the valid data from the second one arrives too late
+        let (corrupt, late) = (keys[0], keys[1]);
+        for (key, byte) in [(corrupt, 9), (late, 3)] {
+            for begin in [0, SUBPIECE_SIZE] {
+                connections[key].handle_message(
+                    PeerMessage::Piece {
+                        index,
+                        begin,
+                        data: vec![byte; SUBPIECE_SIZE as usize].into(),
+                    },
+                    &mut state_ref,
+                    &mut pending_disk_operations,
+                    scope,
+                );
+            }
+        }
+        assert!(connections[late].inflight.is_empty());
+        await_hash_result(
+            &mut state_ref,
+            &mut pending_disk_operations,
+            &mut connections,
+            index,
+            false,
+        );
+        assert!(matches!(
+            connections[corrupt].pending_disconnect,
+            Some(DisconnectReason::BadPeer)
+        ));
+
+        // The piece is requested from the remaining peer
+        tick(
+            &Duration::from_secs(1),
+            &mut connections,
+            &mut state_ref,
+            &mut event_tx,
+        );
+        assert!(state_ref.state().unwrap().holds_piece(index, late));
+        assert_eq!(connections[late].inflight.len(), 2);
+    });
+}
+
+/// A piece that is being hashed isn't interesting, so a peer announcing it at that
+/// point is not worth telling. That changes if the hash turns out not to match.
+#[test]
+fn hash_failure_makes_us_interested_in_peers_that_have_the_piece() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let index = 5;
+        let [corrupt, has_piece, has_nothing] = std::array::from_fn(|_| {
+            connections.insert_established_with_key(|k| generate_peer(true, k))
+        });
+        connections[has_nothing].handle_message(
+            PeerMessage::HaveNone,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[corrupt].handle_message(
+            PeerMessage::Have { index },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        let mut subpieces = state_ref.state().unwrap().allocate_piece(index, corrupt);
+        connections[corrupt].append_and_fill(&mut subpieces);
+        for begin in [0, SUBPIECE_SIZE] {
+            connections[corrupt].handle_message(
+                PeerMessage::Piece {
+                    index,
+                    begin,
+                    data: vec![9; SUBPIECE_SIZE as usize].into(),
+                },
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+        }
+
+        // Announced before the hash result has been handled
+        connections[has_piece].handle_message(
+            PeerMessage::Have { index },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        assert!(!connections[has_piece].is_interesting);
+
+        await_hash_result(
+            &mut state_ref,
+            &mut pending_disk_operations,
+            &mut connections,
+            index,
+            false,
+        );
+
+        sent_and_marked_interested(&connections[has_piece]);
+        assert!(!connections[has_nothing].is_interesting);
+    });
+}
+
 /// Peers that keep contributing to corrupt pieces are eventually disconnected
 /// even when the blame is always shared. Trust drops by two per failure and the
 /// fourth one takes it below the threshold.
