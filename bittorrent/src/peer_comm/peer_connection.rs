@@ -363,6 +363,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             self.conn_id,
             torrent_state,
         );
+        self.last_received_subpiece = None;
     }
 
     fn release_pieces(
@@ -493,21 +494,15 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         }
     }
 
-    /// Non-fast choke: move inflight back to queued (so `release_pieces` can
-    /// release the allocated pieces) and reset the subpiece timeout timer.
-    pub(crate) fn on_non_fast_choke(&mut self) {
-        self.queued.append(&mut self.inflight);
-        self.inflight.clear();
-        self.last_received_subpiece = None;
-    }
-
     /// Drop queued and inflight requests for one piece and reset the subpiece
     /// timeout timer. Used for non-fast-extension peers when they send
     /// `lt_donthave` for that piece.
     pub(crate) fn clear_requests_for_piece(&mut self, index: i32) {
         self.queued.retain(|s| s.index != index);
         self.inflight.retain(|s| s.index != index);
-        self.last_received_subpiece = None;
+        if self.inflight.is_empty() {
+            self.last_received_subpiece = None;
+        }
     }
 
     pub fn request_timeout(&mut self) -> Duration {
@@ -723,10 +718,6 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             PeerMessage::Choke => {
                 log::debug!("[Peer: {}] Peer is choking us!", self.peer_id);
                 self.peer_choking = true;
-                // Interpret all sent pieces as rejected
-                if !self.fast_ext {
-                    self.on_non_fast_choke();
-                }
                 if let Some(torrent_state) = state_ref.state() {
                     if self.fast_ext {
                         // Every inflight request will be answered with a piece or a

@@ -210,16 +210,20 @@ impl PieceSelector {
     /// then recompute interest. Creates the peer's bitbox on first call.
     pub fn peer_gained_piece(&mut self, connection_id: ConnectionId, piece_index: usize) -> bool {
         let num_pieces = self.downloaded_pieces.len();
-        if !self.peer_has_pieces.contains_key(connection_id) {
-            let bits: BitBox<u8, Msb0> = BitVec::repeat(false, num_pieces).into();
-            self.peer_has_pieces.insert(connection_id, bits);
-        }
-        self.peer_has_pieces[connection_id].set(piece_index, true);
+        let bits = self
+            .peer_has_pieces
+            .entry(connection_id)
+            .expect("peer must remain in primary map")
+            .or_insert_with(|| BitVec::repeat(false, num_pieces).into());
+        bits.set(piece_index, true);
         self.update_peer_piece_intrest(connection_id, piece_index)
     }
 
     /// Flip a peer's "interesting pieces" bitfield to reflect that the peer
     /// no longer has `index`.
+    ///
+    /// This only clears the "interesting" bit. Pieces that are currently
+    /// allocated (and therefore not counted as interesting) are not affected.
     ///
     /// Returns `true` if the peer still has at least one piece we want.
     pub fn peer_lost_piece(&mut self, connection_id: ConnectionId, index: usize) -> bool {

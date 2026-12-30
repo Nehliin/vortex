@@ -405,12 +405,6 @@ impl ExtensionProtocol for DontHaveExtension {
             ));
         }
 
-        let held = connection
-            .queued
-            .iter()
-            .chain(&connection.inflight)
-            .any(|s| s.index == index);
-
         let still_interested = torrent_state
             .piece_selector
             .peer_lost_piece(connection.conn_id, index as usize);
@@ -422,16 +416,13 @@ impl ExtensionProtocol for DontHaveExtension {
             connection.queued.retain(|s| s.index != index);
         }
 
-        let still_held = connection
-            .queued
-            .iter()
-            .chain(&connection.inflight)
-            .any(|s| s.index == index);
-        if held && !still_held {
-            torrent_state.deallocate_piece(index, connection.conn_id);
-        }
+        torrent_state.deallocate_piece(index, connection.conn_id);
 
-        if connection.is_interesting && !still_interested {
+        if connection.is_interesting
+            && !still_interested
+            && connection.queued.is_empty()
+            && connection.inflight.is_empty()
+        {
             connection.not_interested();
         }
 
