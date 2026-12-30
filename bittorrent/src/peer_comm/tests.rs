@@ -3668,7 +3668,7 @@ fn request_message_queues_disk_reads() {
 
     rayon::in_place_scope(|scope| {
         let mut state_ref = download_state.as_ref();
-        state_ref.state().unwrap().piece_buffer_pool.stop_tracking();
+        state_ref.state().unwrap().disk_read_pool.stop_tracking();
         let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
         let mut connections = ConnectionManager::new(PeerId::generate(), 128);
         let key = connections.insert_established_with_key(|k| generate_peer(true, k));
@@ -3711,10 +3711,17 @@ fn request_message_queues_disk_reads() {
                 disk_op.op_type,
                 DiskOpType::Read {
                     connection_idx,
-                    piece_offset
-                } if connection_idx == key && piece_offset == 0
+                    piece_offset: 0,
+                    length,
+                } if connection_idx == key && length == SUBPIECE_SIZE as usize
             ));
         }
+        // Only the requested subpiece is read, not the rest of the piece
+        let read_len: usize = pending_disk_operations
+            .iter()
+            .map(|op| op.operation_len)
+            .sum();
+        assert_eq!(read_len, SUBPIECE_SIZE as usize);
 
         pending_disk_operations.clear();
         // Request another subpiece
@@ -3736,9 +3743,13 @@ fn request_message_queues_disk_reads() {
                 disk_op.op_type,
                 DiskOpType::Read {
                     connection_idx,
-                    piece_offset
-                } if connection_idx == key && piece_offset == SUBPIECE_SIZE
+                    piece_offset: SUBPIECE_SIZE,
+                    ..
+                } if connection_idx == key
             ));
+            // The data always goes to the start of the buffer
+            assert_eq!(disk_op.buffer_offset, 0);
+            assert_eq!(disk_op.operation_len, SUBPIECE_SIZE as usize);
         }
 
         pending_disk_operations.clear();
@@ -3762,9 +3773,25 @@ fn request_message_queues_disk_reads() {
             disk_op.op_type,
             DiskOpType::Read {
                 connection_idx,
-                piece_offset: 0
+                piece_offset: 0,
+                ..
             } if connection_idx == key
         ));
+
+        pending_disk_operations.clear();
+        // Requests may be shorter than a subpiece
+        connections[key].handle_message(
+            PeerMessage::Request {
+                index: 1,
+                begin: 0,
+                length: 100,
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        assert_eq!(pending_disk_operations.len(), 1);
+        assert_eq!(pending_disk_operations[0].operation_len, 100);
     });
 }
 
@@ -6304,7 +6331,7 @@ fn request_rejected_when_begin_plus_length_exceeds_piece_len() {
 
     rayon::in_place_scope(|scope| {
         let mut state_ref = download_state.as_ref();
-        state_ref.state().unwrap().piece_buffer_pool.stop_tracking();
+        state_ref.state().unwrap().disk_read_pool.stop_tracking();
         let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
         let mut connections = ConnectionManager::new(PeerId::generate(), 128);
         let key = connections.insert_established_with_key(|k| generate_peer(true, k));
@@ -6407,7 +6434,7 @@ fn request_validation_rejects_out_of_range_values() {
 
     rayon::in_place_scope(|scope| {
         let mut state_ref = download_state.as_ref();
-        state_ref.state().unwrap().piece_buffer_pool.stop_tracking();
+        state_ref.state().unwrap().disk_read_pool.stop_tracking();
         let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
         let mut connections = ConnectionManager::new(PeerId::generate(), 128);
         let key = connections.insert_established_with_key(|k| generate_peer(true, k));
@@ -6479,6 +6506,16 @@ fn request_validation_rejects_out_of_range_values() {
             0,
             SUBPIECE_SIZE,
             -SUBPIECE_SIZE,
+        );
+        // Nothing to send
+        assert_request_rejected(
+            &mut connections[key],
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            0,
+            0,
+            0,
         );
         // Reaches outside of the shorter last piece
         assert_request_rejected(
