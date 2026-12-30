@@ -4,7 +4,6 @@ version = "0.8.0"
 edition = "2024"
 authors = ["Nehliin"]
 description = "An implementation of the bittorrent protocol built on top of io-uring"
-homepage = "https://github.com/Nehliin/vortex"
 repository = "https://github.com/Nehliin/vortex"
 license = "BSD-3-Clause"
 
@@ -16,7 +15,7 @@ slotmap = "1"
 bytes = { workspace = true }
 bitvec = { version = "1.0", default-features = false, features = ["alloc"]}
 arbitrary = { version = "1.4.2", features = ["derive"], optional = true }
-smallvec = "1.15"
+smallvec = "2"
 log = { workspace = true }
 socket2 = "0.6"
 rand = { workspace = true }
@@ -25,7 +24,7 @@ thiserror = "2"
 sha1 = { workspace = true }
 heapless = { workspace = true }
 rayon = "1"
-metrics = { version = "0.24", optional = true }
+metrics = { version = "0.25.1", optional = true }
 bt_bencode = "0.8.2"
 serde = { version = "1", features = ["derive"]}
 crc32c = "0.6.8"
@@ -36,6 +35,6 @@ metrics = ["dep:metrics"]
 
 [dev-dependencies]
 metrics-exporter-prometheus = { workspace = true }
-metrics-util = "0.20"
-metrics = "0.24"
+metrics-util = "0.21"
+metrics = "0.25.1"
 env_logger = { workspace = true }

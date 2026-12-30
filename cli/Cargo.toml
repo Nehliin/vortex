@@ -4,7 +4,6 @@ version = "0.5.1"
 authors = ["Nehliin"]
 edition = "2024"
 description = "A cli for downloading torrents using the bittorrent protocol(s). Built on top of io-uring"
-homepage = "https://github.com/Nehliin/vortex"
 repository = "https://github.com/Nehliin/vortex"
 license = "BSD-3-Clause"
 
@@ -15,7 +14,7 @@ log = { workspace = true }
 env_logger = { workspace = true }
 vortex-bittorrent = { path = "../bittorrent", version = "0.8" }
 heapless = { workspace = true }
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 mainline = { version = "6", default-features = false, features = ["node"]}
 metrics-exporter-prometheus = { workspace = true, optional = true }
 clap = { version = "4.6.0", features = ["derive"] }
