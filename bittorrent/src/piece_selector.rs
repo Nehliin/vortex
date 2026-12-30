@@ -318,7 +318,7 @@ pub struct DownloadedPiece {
     pub conn_id: ConnectionId,
     pub hash_matched: bool,
     pub buffer: Buffer,
-    pub downloaders: SmallVec<[ConnectionId; 5]>,
+    pub downloaders: SmallVec<ConnectionId, 5>,
 }
 
 #[derive(Debug)]
@@ -332,10 +332,10 @@ pub struct Piece {
     pub piece_data: Buffer,
     /// Connections the piece is currently allocated to. A connection is in here
     /// at most once, which makes releasing a piece idempotent per connection.
-    pub holders: SmallVec<[ConnectionId; 5]>,
+    pub holders: SmallVec<ConnectionId, 5>,
     /// Connections that contributed bytes to the piece, used to assign blame
     /// on hash failures. Unlike `holders` it's never shrunk.
-    pub downloaders: SmallVec<[ConnectionId; 5]>,
+    pub downloaders: SmallVec<ConnectionId, 5>,
 }
 
 impl Piece {
@@ -396,7 +396,7 @@ impl Piece {
         }
     }
 
-    pub fn into_downloaders_and_buffer(self) -> (SmallVec<[ConnectionId; 5]>, Buffer) {
+    pub fn into_downloaders_and_buffer(self) -> (SmallVec<ConnectionId, 5>, Buffer) {
         (self.downloaders, self.piece_data)
     }
 

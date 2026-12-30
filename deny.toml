@@ -20,6 +20,7 @@ skip = [
     { name = "cpufeatures", version = "*" },
     { name = "windows-sys", version = "0.61.*" },
     { name = "windows-link", version = "0.2.*" },
+    { name = "smallvec", version = "1.16.7" },
     { name = "lru", version = "*" },
     { name = "syn", version = "*" },
     # thanks to lava-torrent
