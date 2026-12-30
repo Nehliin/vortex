@@ -277,13 +277,10 @@ impl PieceSelector {
     }
 
     #[inline]
-    pub fn mark_not_allocated(&mut self, index: i32, connection_id: ConnectionId) {
+    pub fn mark_not_allocated(&mut self, index: i32) {
         let index = index as usize;
         debug_assert!(self.allocated_pieces[index]);
         self.allocated_pieces.set(index, false);
-        // Mark the piece as interesting again so it can be picked again
-        // if necessary
-        self.update_peer_piece_intrest(connection_id, index);
     }
 
     #[inline]
@@ -356,7 +353,6 @@ impl PieceSelector {
 #[derive(Debug)]
 pub struct DownloadedPiece {
     pub index: usize,
-    pub conn_id: ConnectionId,
     pub hash_matched: bool,
     pub buffer: Buffer,
     pub downloaders: SmallVec<ConnectionId, 5>,

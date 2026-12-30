@@ -436,7 +436,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         });
     }
 
-    fn interested(&mut self) {
+    pub fn interested(&mut self) {
         // Consider requesting pieces here if we are unchoked
         // this might happen after an unchoke request
         self.is_interesting = true;
@@ -1229,7 +1229,6 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                     log::debug!("Piece {index} download completed, sending to hash thread");
                     torrent_state.piece_selector.mark_downloaded(index as usize);
                     let complete_tx = torrent_state.downloaded_piece_tx.clone();
-                    let conn_id = self.conn_id;
                     let piece_len = torrent_state.piece_selector.piece_len(index);
                     let metadata = state_ref.metadata().unwrap();
                     scope.spawn(move |_| {
@@ -1240,7 +1239,6 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                         complete_tx
                             .send(DownloadedPiece {
                                 index: index as usize,
-                                conn_id,
                                 hash_matched,
                                 buffer,
                                 downloaders,
