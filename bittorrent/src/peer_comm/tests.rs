@@ -2236,8 +2236,8 @@ fn choked_peer_with_empty_inflight_is_not_snubbed() {
         assert!(!connections[key].inflight.is_empty());
         assert!(connections[key].last_received_subpiece.is_some());
 
-        // The peer chokes us. As a non fast_ext peer this clears inflight but
-        // does NOT reset the timeout anchor (last_received_subpiece).
+        // The peer chokes us. As a non fast_ext peer this clears inflight
+        // and resets the timeout anchor (last_received_subpiece = None).
         connections[key].handle_message(
             PeerMessage::Choke,
             &mut state_ref,
@@ -2246,7 +2246,7 @@ fn choked_peer_with_empty_inflight_is_not_snubbed() {
         );
         assert!(connections[key].peer_choking);
         assert!(connections[key].inflight.is_empty());
-        assert!(connections[key].last_received_subpiece.is_some());
+        assert!(connections[key].last_received_subpiece.is_none());
 
         // Let the timeout window elapse on the now-stale anchor.
         connections[key].last_received_subpiece = Some(Instant::now() - Duration::from_secs(3));
@@ -7446,5 +7446,337 @@ fn snubbed_peer_with_full_request_window_gets_no_new_piece() {
         );
         assert!(!connections[key].queued.is_empty());
         assert_eq!(state_ref.state().unwrap().num_allocated(), 2);
+    });
+}
+
+// ─────────────── BEP 54: lt_donthave ───────────────
+
+#[test]
+fn dont_have_extension_registers_in_handshake() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(false, k));
+        connections[key].extended_extension = true;
+
+        assert!(connections[key].extensions.is_empty());
+
+        // Peer's handshake: { m: { "lt_donthave": 5 } }
+        // The 5 is THEIR chosen id (arbitrary). We store it but only
+        // use it when WE send. Incoming dispatch uses OUR id (3).
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 0,
+                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // Registered under OUR id (3), not theirs (5)
+        assert!(connections[key].extensions.contains_key(&3u8));
+        assert!(!connections[key].extensions.contains_key(&5u8));
+        assert!(connections[key].pending_disconnect.is_none());
+    });
+}
+
+#[test]
+fn dont_have_basic_makes_peer_uninteresting() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(false, k));
+        connections[key].extended_extension = true;
+
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 0,
+                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // Peer announces piece 5
+        connections[key].handle_message(
+            PeerMessage::Have { index: 5 },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        assert!(connections[key].is_interesting);
+        connections[key].outgoing_msgs_buffer.clear();
+
+        // Peer drops piece 5. id=3 is OUR id from EXTENSIONS.
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 3,
+                data: (5u32).to_be_bytes().to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        assert!(connections[key].pending_disconnect.is_none());
+        assert!(!connections[key].is_interesting);
+        assert!(
+            connections[key]
+                .outgoing_msgs_buffer
+                .contains(&PeerMessage::NotInterested)
+        );
+
+        let torrent_state = state_ref.state().unwrap();
+        assert!(
+            !torrent_state
+                .piece_selector
+                .interesting_peer_pieces(connections[key].conn_id)
+                .unwrap()[5]
+        );
+    });
+}
+
+#[test]
+fn dont_have_with_other_pieces_keeps_interest() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(false, k));
+        connections[key].extended_extension = true;
+
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 0,
+                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // Peer has pieces 5 and 6
+        for idx in [5, 6] {
+            connections[key].handle_message(
+                PeerMessage::Have { index: idx },
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+        }
+        assert!(connections[key].is_interesting);
+        connections[key].outgoing_msgs_buffer.clear();
+
+        // Drop only piece 5
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 3,
+                data: (5u32).to_be_bytes().to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // Still interested — piece 6 remains
+        assert!(connections[key].is_interesting);
+        assert!(
+            !connections[key]
+                .outgoing_msgs_buffer
+                .contains(&PeerMessage::NotInterested)
+        );
+
+        let torrent_state = state_ref.state().unwrap();
+        let bits = torrent_state
+            .piece_selector
+            .interesting_peer_pieces(connections[key].conn_id)
+            .unwrap();
+        assert!(!bits[5]);
+        assert!(bits[6]);
+    });
+}
+
+#[test]
+fn dont_have_clears_inflight_and_queued_non_fast_ext() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        // fast_ext = false
+        let key = connections.insert_established_with_key(|k| generate_peer(false, k));
+        connections[key].extended_extension = true;
+
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 0,
+                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].handle_message(
+            PeerMessage::Have { index: 5 },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].peer_choking = false;
+
+        // Allocate piece 5 and fill the request queue
+        let torrent_state = state_ref.state().unwrap();
+        let mut subpieces = torrent_state.allocate_piece(5, connections[key].conn_id);
+        connections[key].append_and_fill(&mut subpieces);
+
+        assert!(
+            connections[key].inflight.iter().any(|s| s.index == 5),
+            "precondition: piece 5 must be inflight"
+        );
+
+        // DontHave — without fast_ext we must clean up ourselves
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 3,
+                data: (5u32).to_be_bytes().to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        assert!(
+            connections[key].inflight.iter().all(|s| s.index != 5),
+            "inflight for piece 5 must be cleared without fast_ext"
+        );
+        assert!(
+            connections[key].queued.iter().all(|s| s.index != 5),
+            "queued for piece 5 must be cleared"
+        );
+        assert!(connections[key].pending_disconnect.is_none());
+    });
+}
+
+#[test]
+fn dont_have_keeps_inflight_with_fast_ext() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        // fast_ext = true
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        connections[key].extended_extension = true;
+
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 0,
+                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].handle_message(
+            PeerMessage::Have { index: 5 },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].peer_choking = false;
+
+        let torrent_state = state_ref.state().unwrap();
+        let mut subpieces = torrent_state.allocate_piece(5, connections[key].conn_id);
+        connections[key].append_and_fill(&mut subpieces);
+
+        let inflight_before = connections[key].inflight.len();
+        assert!(inflight_before > 0);
+        assert!(connections[key].inflight.iter().all(|s| s.index == 5));
+
+        // DontHave — WITH fast_ext, peer will send RejectRequest,
+        // so we must NOT clear inflight ourselves
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 3,
+                data: (5u32).to_be_bytes().to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // inflight untouched
+        assert_eq!(connections[key].inflight.len(), inflight_before);
+        assert!(connections[key].inflight.iter().all(|s| s.index == 5));
+        // queued cleared (never sent, no RejectRequest will ever come)
+        assert!(connections[key].queued.is_empty());
+        assert!(connections[key].pending_disconnect.is_none());
+    });
+}
+
+#[test]
+fn dont_have_survives_hash_failure_interest_recompute() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(false, k));
+        connections[key].extended_extension = true;
+
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 0,
+                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].handle_message(
+            PeerMessage::Have { index: 5 },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // Allocate piece 5 to this peer so interesting bit flips off
+        let torrent_state = state_ref.state().unwrap();
+        let _ = torrent_state.allocate_piece(5, connections[key].conn_id);
+
+        // Peer sends DontHave(5)
+        connections[key].handle_message(
+            PeerMessage::Extended {
+                id: 3,
+                data: (5u32).to_be_bytes().to_vec().into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // Simulate hash failure: deallocate + recompute interest
+        let torrent_state = state_ref.state().unwrap();
+        let still_interesting = torrent_state
+            .piece_selector
+            .update_peer_piece_intrest(connections[key].conn_id, 5);
+
+        assert!(
+            !still_interesting,
+            "peer that dropped piece 5 must NOT be re-marked interesting after recompute"
+        );
     });
 }

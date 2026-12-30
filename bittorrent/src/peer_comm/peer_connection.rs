@@ -363,6 +363,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             self.conn_id,
             torrent_state,
         );
+        self.last_received_subpiece = None;
     }
 
     fn release_pieces(
@@ -490,6 +491,17 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             } else {
                 break;
             }
+        }
+    }
+
+    /// Drop queued and inflight requests for one piece and reset the subpiece
+    /// timeout timer. Used for non-fast-extension peers when they send
+    /// `lt_donthave` for that piece.
+    pub(crate) fn clear_requests_for_piece(&mut self, index: i32) {
+        self.queued.retain(|s| s.index != index);
+        self.inflight.retain(|s| s.index != index);
+        if self.inflight.is_empty() {
+            self.last_received_subpiece = None;
         }
     }
 
@@ -806,7 +818,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                     let index = index as usize;
                     let is_interesting = torrent_state
                         .piece_selector
-                        .update_peer_piece_intrest(self.conn_id, index);
+                        .peer_gained_piece(self.conn_id, index);
                     if is_interesting && !self.is_interesting {
                         self.interested();
                     }
