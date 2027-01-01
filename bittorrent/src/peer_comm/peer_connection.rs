@@ -411,7 +411,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         self.outgoing_msgs_buffer.push(PeerMessage::Have { index });
     }
 
-    fn reject_request(
+    pub fn reject_request(
         &mut self,
         index: i32,
         begin: i32,

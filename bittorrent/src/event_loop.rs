@@ -316,18 +316,41 @@ fn event_error_handler<'state, Q: SubmissionQueue>(
                         data,
                         piece_idx,
                         connection_idx,
+                        piece_offset,
+                        length,
                         ..
                     } => {
                         log::error!("{err_str} - Failed to read piece_idx from disk: {piece_idx}");
                         let state = state_ref
                             .state()
                             .expect("must have initialized state before starting disk io");
-                        if let Ok(buffer) = Rc::try_unwrap(data) {
-                            if let Some(connection) =
-                                connection_manager.established_mut(connection_idx)
-                            {
-                                connection.inflight_subpiece_reads -= 1;
+                        if let Some(connection) = connection_manager.established_mut(connection_idx)
+                        {
+                            connection.inflight_subpiece_reads -= 1;
+                            if connection.fast_ext {
+                                connection.reject_request(
+                                    piece_idx,
+                                    piece_offset,
+                                    length as i32,
+                                    state.config.max_reported_outstanding_requests as usize,
+                                );
                             }
+                        }
+                        // The request might be split across several files.
+                        for event in io.events.values_mut() {
+                            if let EventType::DiskRead {
+                                data: other_data,
+                                connection_idx,
+                                ..
+                            } = &mut event.typ
+                                && Rc::ptr_eq(other_data, &data)
+                            {
+                                // It's already rejected so the remaining reads
+                                // must not result in additional reject requests
+                                *connection_idx = ConnectionId::null();
+                            }
+                        }
+                        if let Ok(buffer) = Rc::try_unwrap(data) {
                             state.disk_read_pool.return_buffer(buffer);
                         }
                         io.inflight_disk_ops -= 1;

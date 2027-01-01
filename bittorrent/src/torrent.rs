@@ -471,6 +471,11 @@ impl InitializedState {
         }
     }
 
+    pub(crate) fn on_failed_write(&mut self, piece_idx: i32, piece_buffer: Buffer) {
+        self.piece_buffer_pool.return_buffer(piece_buffer);
+        self.piece_selector.mark_not_received(piece_idx as usize);
+    }
+
     /// Store a received subpiece. Returns the piece if this was the last missing part of it
     pub fn on_subpiece(
         &mut self,
