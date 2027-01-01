@@ -614,6 +614,10 @@ impl<'scope, 'state: 'scope> EventLoop {
                 }
                 io.sq.sync();
             };
+            if let Some(torrent_state) = state_ref.state() {
+                // Nobody is left to finish these
+                torrent_state.discard_abandoned_pieces(&mut connection_manager);
+            }
             io.read_ring.unregister(&submitter)?;
             result
         })
@@ -994,7 +998,9 @@ pub(crate) fn conn_parse_and_handle_msgs<'scope, 'f_store: 'scope>(
             }
         }
     }
-    connection.fill_request_queue();
+    if let Some(torrent_state) = state.state() {
+        connection.fill_request_queue(&mut torrent_state.piece_selector);
+    }
 }
 
 fn report_tick_metrics(
@@ -1007,7 +1013,7 @@ fn report_tick_metrics(
     let mut progress = None;
 
     if let Some(torrent_state) = state.state() {
-        pieces_allocated = torrent_state.piece_selector.total_allocated();
+        pieces_allocated = torrent_state.piece_selector.total_in_progress();
         progress = Some(torrent_state.piece_selector.progress());
         #[cfg(feature = "metrics")]
         {
@@ -1073,6 +1079,8 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
         // Filter out connections that are pending diconnect
         .filter(|(_, conn)| conn.pending_disconnect.is_none())
     {
+        // They might be available again
+        connection.rejected_pieces.clear();
         if connection.last_seen.elapsed() > Duration::from_secs(120) {
             log::warn!("Inactivity timeout: {}", connection.peer_id);
             // TODO: This will not release it's unchoke slot until next interval
@@ -1132,8 +1140,11 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
         connection.network_stats.download_throughput = 0;
         connection.network_stats.upload_throughput = 0;
     }
+    if let Some(torrent_state) = torrent_state.state() {
+        torrent_state.discard_abandoned_pieces(connections);
+    }
     let mut peer_metrics = Vec::with_capacity(connections.total_connections());
-    // Request new pieces and fill up request queues
+    // Fill up request queues, starting with the peers that have the most room
     let mut peer_bandwidth: Vec<_> = connections
         .iter_established_mut()
         .filter_map(|(key, peer)| {
@@ -1146,33 +1157,10 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
         })
         .collect();
     peer_bandwidth.sort_unstable_by(|(_, a), (_, b)| a.cmp(b).reverse());
-    for (peer_key, mut bandwidth) in peer_bandwidth {
+    for (peer_key, _) in peer_bandwidth {
         let peer = &mut connections[peer_key];
         if let Some(torrent_state) = torrent_state.state() {
-            while {
-                let bandwitdth_available_for_new_piece =
-                    bandwidth > (torrent_state.piece_selector.avg_num_subpieces() as usize / 2);
-                let nothing_queued = peer.queued.is_empty();
-                // Healthy peers get a piece queued up ahead even if their request window
-                // is full so there is something to request as soon as a slot frees up.
-                // Snubbed peers only get one once a slot is free: their window may be
-                // filled by timed out requests that are never answered and a piece queued
-                // behind those would stay allocated to an unresponsive peer.
-                let may_queue_ahead = !peer.snubbed || bandwidth > 0;
-                (bandwitdth_available_for_new_piece || (nothing_queued && may_queue_ahead))
-                    && !peer.peer_choking
-            } {
-                if let Some(next_piece) = peer.next_piece(&mut torrent_state.piece_selector) {
-                    let mut queue = torrent_state.allocate_piece(next_piece, peer.conn_id);
-                    let queue_len = queue.len();
-                    peer.append_and_fill(&mut queue);
-                    // Remove all subpieces from available bandwidth
-                    bandwidth -= (queue_len).min(bandwidth);
-                } else {
-                    break;
-                }
-            }
-            peer.fill_request_queue();
+            peer.fill_request_queue(&mut torrent_state.piece_selector);
         }
         let metrics = peer.report_metrics();
         peer_metrics.push(metrics);
