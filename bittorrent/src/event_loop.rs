@@ -313,13 +313,21 @@ fn event_error_handler<'state, Q: SubmissionQueue>(
                         io.inflight_disk_ops -= 1;
                     }
                     EventType::DiskRead {
-                        data, piece_idx, ..
+                        data,
+                        piece_idx,
+                        connection_idx,
+                        ..
                     } => {
                         log::error!("{err_str} - Failed to read piece_idx from disk: {piece_idx}");
                         let state = state_ref
                             .state()
                             .expect("must have initialized state before starting disk io");
                         if let Ok(buffer) = Rc::try_unwrap(data) {
+                            if let Some(connection) =
+                                connection_manager.established_mut(connection_idx)
+                            {
+                                connection.inflight_subpiece_reads -= 1;
+                            }
                             state.disk_read_pool.return_buffer(buffer);
                         }
                         io.inflight_disk_ops -= 1;
@@ -865,6 +873,7 @@ impl<'scope, 'state: 'scope> EventLoop {
                     // The connection may have been closed inbetween the read being scheduled
                     // and it completing. That's fine
                     if let Some(connection) = connection_manager.established_mut(connection_idx) {
+                        connection.inflight_subpiece_reads -= 1;
                         connection.send_piece(
                             piece_idx,
                             piece_offset,
@@ -1268,7 +1277,8 @@ mod tests {
     //     todo!()
     // }
 
-    // Peers should receive exactly the data they requested
+    // Peers should receive exactly the data they requested, and be able to keep requesting
+    // data as long as they stay within the limit of outstanding requests
     #[test]
     fn requested_data_is_sent_to_peer() {
         use std::io::{Read, Write};
@@ -1281,6 +1291,8 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(move || {
                 let mut seeding_state = setup_seeding_test();
+                // Same as the number of requests sent at once below
+                seeding_state.config.max_reported_outstanding_requests = 4;
                 info_hash_tx.send(seeding_state.info_hash).unwrap();
                 let ring = IoUring::builder()
                     .setup_single_issuer()
@@ -1318,47 +1330,59 @@ mod tests {
                 write_handshake(PeerId::generate(), info_hash, &mut outgoing);
                 PeerMessage::HaveNone.encode(&mut outgoing);
                 PeerMessage::Interested.encode(&mut outgoing);
-                for (index, begin, length) in requests {
-                    PeerMessage::Request {
-                        index,
-                        begin,
-                        length,
-                    }
-                    .encode(&mut outgoing);
-                }
                 stream.write_all(&outgoing).unwrap();
 
                 let mut handshake = [0; HANDSHAKE_SIZE];
                 stream.read_exact(&mut handshake).unwrap();
-                let mut decoder = PeerMessageDecoder::new(1 << 16);
-                let mut received = Vec::new();
-                let mut buf = [0; 1 << 14];
-                while received.len() < requests.len() {
-                    let len = stream.read(&mut buf).unwrap();
-                    assert_ne!(
-                        len, 0,
-                        "Connection closed before all requests were answered"
-                    );
-                    decoder.append_data(&buf[..len]);
-                    for message in decoder.by_ref() {
-                        if let PeerMessage::Piece { index, begin, data } = message.unwrap() {
-                            received.push((index, begin, data));
-                        }
-                    }
-                }
-
                 // Content of the files in setup_seeding_test
                 let mut first_piece = vec![3; (SUBPIECE_SIZE * 2) as usize];
                 first_piece[..64].fill(1);
                 first_piece[64..164].fill(2);
-                for (index, begin, length) in requests {
-                    let expected = &first_piece[begin as usize..(begin + length) as usize];
-                    assert!(
-                        received
-                            .iter()
-                            .any(|(i, b, data)| *i == index && *b == begin && data == expected),
-                        "Missing or incorrect response, begin: {begin}, length: {length}"
-                    );
+
+                let mut decoder = PeerMessageDecoder::new(1 << 16);
+                let mut buf = [0; 1 << 14];
+                for _ in 0..5 {
+                    outgoing.clear();
+                    for (index, begin, length) in requests {
+                        PeerMessage::Request {
+                            index,
+                            begin,
+                            length,
+                        }
+                        .encode(&mut outgoing);
+                    }
+                    stream.write_all(&outgoing).unwrap();
+
+                    let mut received = Vec::new();
+                    while received.len() < requests.len() {
+                        let len = stream.read(&mut buf).unwrap();
+                        assert_ne!(
+                            len, 0,
+                            "Connection closed before all requests were answered"
+                        );
+                        decoder.append_data(&buf[..len]);
+                        for message in decoder.by_ref() {
+                            match message.unwrap() {
+                                PeerMessage::Piece { index, begin, data } => {
+                                    received.push((index, begin, data));
+                                }
+                                msg @ PeerMessage::RejectRequest { .. } => {
+                                    panic!("Request within the limit was rejected: {msg:?}")
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    for (index, begin, length) in requests {
+                        let expected = &first_piece[begin as usize..(begin + length) as usize];
+                        assert!(
+                            received
+                                .iter()
+                                .any(|(i, b, data)| *i == index && *b == begin && data == expected),
+                            "Missing or incorrect response, begin: {begin}, length: {length}"
+                        );
+                    }
                 }
             });
             let result = peer.join();

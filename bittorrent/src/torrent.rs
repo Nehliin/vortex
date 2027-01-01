@@ -50,9 +50,9 @@ pub struct Config {
     /// The max number of total connections that can be open at a time for the torrent
     pub max_connections: usize,
     /// The max number of outstanding requests this vortex should report to other peers via the
-    /// `reqq` extension. This currently does not impact the behavoir of vortex but it should impact
-    /// the amount of load connected peers send to us. Vortex does respect connected peers reported
-    /// `reqq` value.
+    /// `reqq` extension. Requests from a peer that already has this many requests queued up is rejected,
+    /// which limits how much memory a single peer can use. Vortex also does respect
+    /// connected peers reported `reqq` value.
     pub max_reported_outstanding_requests: u64,
     /// The maximal amount of allowed unchoked peers at any given time
     pub max_unchoked: u32,
