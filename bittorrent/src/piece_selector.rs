@@ -38,6 +38,17 @@ pub struct Subpiece {
     pub released: bool,
 }
 
+// The order of the variants matters, the first one has the highest priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PiecePriority {
+    /// Partially received but nobody is downloading the rest
+    Abandoned,
+    /// Nothing is received or requested
+    Untouched,
+    /// Other peers are already downloading it
+    Requested,
+}
+
 /// A subpiece is either free, requested or received. A piece is downloaded when all of
 /// its subpieces are received and completed when the hash has been verified as well.
 pub struct PieceSelector {
@@ -139,6 +150,17 @@ impl PieceSelector {
         self.free[self.subpiece_range(index)].any()
     }
 
+    /// Only relevant for pieces that have free subpieces
+    fn piece_priority(&self, index: usize) -> PiecePriority {
+        if self.is_piece_requested(index) {
+            PiecePriority::Requested
+        } else if self.received[self.subpiece_range(index)].any() {
+            PiecePriority::Abandoned
+        } else {
+            PiecePriority::Untouched
+        }
+    }
+
     /// Everything the peer has is already requested, find a subpiece that is worth requesting from
     /// this peer as well
     pub fn endgame_subpiece(
@@ -165,6 +187,15 @@ impl PieceSelector {
         let num_pieces = self.completed_pieces.len();
         // Start out with random pieces to quickly get something that others don't have
         if (self.completed_pieces.count_ones() as f32) < num_pieces as f32 * 0.05 {
+            // Pick abandoned pieces first
+            let abandoned = peer_pieces.iter_ones().find(|index| {
+                self.piece_has_free(*index)
+                    && self.piece_priority(*index) == PiecePriority::Abandoned
+                    && !excluded.contains(&(*index as i32))
+            });
+            if let Some(index) = abandoned {
+                return Some(index as i32);
+            }
             for _ in 0..5 {
                 let index = self.rng_gen.random_range(0..num_pieces);
                 if peer_pieces[index]
@@ -175,14 +206,13 @@ impl PieceSelector {
                 }
             }
         }
-        // Rarest first but only help out with pieces other peers are
-        // working on if there is nothing else do request
+        // Highest priority first and then the rarest one
         peer_pieces
             .iter_ones()
             .filter(|index| self.piece_has_free(*index) && !excluded.contains(&(*index as i32)))
             .min_by_key(|index| {
                 (
-                    self.is_piece_requested(*index),
+                    self.piece_priority(*index),
                     self.num_peers_with_piece(*index),
                 )
             })
@@ -504,6 +534,13 @@ mod tests {
         assert_ne!(selector.find_piece(peer, &[3]), Some(3));
         assert_eq!(selector.find_piece(peer, &[1, 2, 3]), None);
 
+        // Unless a more common one only is missing a part that nobody is downloading
+        let mut request = selector.take_free(1, 1).next().unwrap();
+        selector.mark_received(1, SUBPIECE_SIZE);
+        assert_eq!(selector.find_piece(peer, &[]), Some(3));
+        selector.release(&mut request);
+        assert_eq!(selector.find_piece(peer, &[]), Some(1));
+
         // Announcing a piece twice doesn't make it more common
         add_peer(&mut selector, 1, &[3, 3]);
         assert_eq!(availability(&selector), [0, 3, 2, 1, 2]);
@@ -547,10 +584,13 @@ mod tests {
         let mut selector = setup(PIECE_LENGTH * 3);
         let peer = add_peer(&mut selector, 1, &[0, 1, 2]);
         assert_eq!(selector.take_free(0, 1).count(), 1);
+        selector.mark_received(0, SUBPIECE_SIZE);
         selector.mark_received(2, 0);
         for _ in 0..50 {
             assert_eq!(selector.find_piece(peer, &[2]), Some(1));
         }
+        // Finishing what's already started is even better
+        assert_eq!(selector.find_piece(peer, &[]), Some(2));
     }
 
     #[test]

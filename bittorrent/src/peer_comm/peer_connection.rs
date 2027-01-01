@@ -346,6 +346,12 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
             return;
         };
         self.release_all_requests(&mut torrent_state.piece_selector);
+        if matches!(self.pending_disconnect, Some(DisconnectReason::BadPeer)) {
+            // The data is most likely corrupt and whoever ends up completing the
+            // pieces shouldn't be blamed for it
+            let conn_id = self.conn_id;
+            torrent_state.discard_partial_pieces(|piece| piece.downloaders.contains(&conn_id));
+        }
         torrent_state.piece_selector.remove_peer(self.conn_id);
         // Don't count disconnected peers
         if !self.is_choking {

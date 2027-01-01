@@ -2072,9 +2072,9 @@ fn snubbed_peer() {
         assert!(connections[key].snubbed);
         assert!(connections[key].inflight[0].released);
         let torrent_state = state_ref.state().unwrap();
-        // Nobody is working on the piece anymore
-        assert!(torrent_state.pieces[index as usize].is_none());
-        assert!(!torrent_state.piece_selector.has_received(index, 0));
+        // Nobody is working on the piece anymore but the progress is kept
+        assert!(torrent_state.pieces[index as usize].is_some());
+        assert!(torrent_state.piece_selector.has_received(index, 0));
         assert!(
             !torrent_state
                 .piece_selector
@@ -6617,6 +6617,8 @@ fn hash_failure_from_single_downloader_disconnects_immediately() {
 #[test]
 fn hash_failure_with_multiple_downloaders_penalizes_without_disconnecting() {
     let mut download_state = setup_test();
+    let mut event_q = Queue::<TorrentEvent, 512>::new();
+    let (mut event_tx, _event_rx) = event_q.split();
 
     rayon::in_place_scope(|scope| {
         let mut state_ref = download_state.as_ref();
@@ -6681,6 +6683,47 @@ fn hash_failure_with_multiple_downloaders_penalizes_without_disconnecting() {
                 connections[key].pending_disconnect
             );
         }
+
+        // Peer A corrupts another piece but leaves before peer B has downloaded the rest
+        request_piece(&mut connections[key_a], state_ref.state().unwrap(), 1);
+        connections[key_a].handle_message(
+            PeerMessage::Piece {
+                index: 1,
+                begin: 0,
+                data: vec![9; SUBPIECE_SIZE as usize].into(),
+            },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key_a].pending_disconnect = Some(DisconnectReason::Idle);
+        let mut io = Io::new(
+            BackloggedSubmissionQueue::new(MockSubmissionQueue),
+            &torrent::Config::default(),
+        );
+        connections.execute_pending_disconnects(&mut io, &mut state_ref, &mut event_tx);
+        request_piece(&mut connections[key_b], state_ref.state().unwrap(), 1);
+        let remaining = connections[key_b].inflight.back().copied().unwrap();
+        assert_eq!((remaining.index, remaining.offset), (1, SUBPIECE_SIZE));
+        deliver(
+            &mut connections[key_b],
+            remaining,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        await_hash_result(
+            &mut state_ref,
+            &mut pending_disk_operations,
+            &mut connections,
+            1,
+            false,
+        );
+        assert_eq!(
+            connections[key_b].trust(),
+            -2,
+            "Peer B shouldn't be blamed when another contributor has left"
+        );
     });
 }
 
@@ -7346,7 +7389,7 @@ fn new_requests_are_sent_as_data_arrives() {
 }
 
 #[test]
-fn progress_is_discarded_once_nobody_works_on_the_piece() {
+fn progress_is_kept_when_nobody_works_on_the_piece() {
     let mut download_state = setup_test();
     let mut event_q = Queue::<TorrentEvent, 512>::new();
     let (mut event_tx, _event_rx) = event_q.split();
@@ -7380,16 +7423,8 @@ fn progress_is_discarded_once_nobody_works_on_the_piece() {
             scope,
         );
 
-        // The rest of the piece is taken over by another peer
-        let torrent_state = state_ref.state().unwrap();
-        connections[key_a].on_request_timeout(torrent_state);
-        request_piece(&mut connections[key_b], torrent_state, index);
-        torrent_state.discard_abandoned_pieces(&mut connections);
-        assert!(torrent_state.piece_selector.has_received(index, 0));
-        assert!(torrent_state.pieces[index as usize].is_some());
-
-        // Now there is nobody left
-        connections[key_b].release_all_requests(&mut torrent_state.piece_selector);
+        // Nobody is left to finish the piece
+        connections[key_a].on_disconnect(&mut state_ref);
         connections[key_a].is_interesting = false;
         connections[key_b].is_interesting = false;
         tick(
@@ -7399,9 +7434,75 @@ fn progress_is_discarded_once_nobody_works_on_the_piece() {
             &mut event_tx,
         );
         let torrent_state = state_ref.state().unwrap();
-        assert!(!torrent_state.piece_selector.has_received(index, 0));
-        assert!(!torrent_state.piece_selector.is_in_progress(index as usize));
-        assert!(torrent_state.pieces[index as usize].is_none());
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
+        assert!(torrent_state.pieces[index as usize].is_some());
+
+        // The next peer starts with the part that's missing
+        connections[key_b].is_interesting = true;
+        connections[key_b].fill_request_queue(&mut torrent_state.piece_selector);
+        let first = connections[key_b].inflight[0];
+        assert_eq!((first.index, first.offset), (index, SUBPIECE_SIZE));
+        assert_ne!(connections[key_b].inflight[1].index, index);
+        deliver(
+            &mut connections[key_b],
+            first,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        await_hash_result(
+            &mut state_ref,
+            &mut pending_disk_operations,
+            &mut connections,
+            index,
+            true,
+        );
+        state_ref.state().unwrap().piece_buffer_pool.stop_tracking();
+    });
+}
+
+// Whoever completes the piece would be blamed for the corrupt data otherwise
+#[test]
+fn partial_pieces_from_bad_peers_are_discarded() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let [bad, idle, other] = std::array::from_fn(|_| {
+            unchoked_seed(
+                &mut connections,
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+                true,
+            )
+        });
+        for (key, index) in [(bad, 1), (bad, 2), (idle, 3)] {
+            request_piece(&mut connections[key], state_ref.state().unwrap(), index);
+            let subpiece = connections[key].inflight[0];
+            deliver(
+                &mut connections[key],
+                subpiece,
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+            connections[key].release_piece(index, &mut state_ref.state().unwrap().piece_selector);
+            connections[key].inflight.clear();
+        }
+        // Somebody else has already started on the rest of this one
+        request_piece(&mut connections[other], state_ref.state().unwrap(), 2);
+
+        connections[bad].pending_disconnect = Some(DisconnectReason::BadPeer);
+        connections[bad].on_disconnect(&mut state_ref);
+
+        let torrent_state = state_ref.state().unwrap();
+        assert!(torrent_state.pieces[1].is_none());
+        assert!(!torrent_state.piece_selector.is_in_progress(1));
+        assert!(torrent_state.pieces[2].is_some());
+        assert!(torrent_state.pieces[3].is_some());
     });
 }
 
