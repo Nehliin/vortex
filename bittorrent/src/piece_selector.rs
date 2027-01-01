@@ -534,6 +534,13 @@ mod tests {
         assert_ne!(selector.find_piece(peer, &[3]), Some(3));
         assert_eq!(selector.find_piece(peer, &[1, 2, 3]), None);
 
+        // Unless a more common one only is missing a part that nobody is downloading
+        let mut request = selector.take_free(1, 1).next().unwrap();
+        selector.mark_received(1, SUBPIECE_SIZE);
+        assert_eq!(selector.find_piece(peer, &[]), Some(3));
+        selector.release(&mut request);
+        assert_eq!(selector.find_piece(peer, &[]), Some(1));
+
         // Announcing a piece twice doesn't make it more common
         add_peer(&mut selector, 1, &[3, 3]);
         assert_eq!(availability(&selector), [0, 3, 2, 1, 2]);
@@ -577,10 +584,13 @@ mod tests {
         let mut selector = setup(PIECE_LENGTH * 3);
         let peer = add_peer(&mut selector, 1, &[0, 1, 2]);
         assert_eq!(selector.take_free(0, 1).count(), 1);
+        selector.mark_received(0, SUBPIECE_SIZE);
         selector.mark_received(2, 0);
         for _ in 0..50 {
             assert_eq!(selector.find_piece(peer, &[2]), Some(1));
         }
+        // Finishing what's already started is even better
+        assert_eq!(selector.find_piece(peer, &[]), Some(2));
     }
 
     #[test]
