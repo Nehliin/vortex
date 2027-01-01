@@ -452,8 +452,15 @@ impl InitializedState {
                 self.piece_buffer_pool.return_buffer(completed_piece.buffer);
                 log::error!("Piece hash didn't match expected hash!");
                 let instaban = completed_piece.downloaders.len() == 1;
-                for conn_id in completed_piece.downloaders {
-                    if let Some(connection) = connections.established_mut(conn_id) {
+                // Someone that already left might have sent the corrupt data
+                // so the remaining peers can't be blamed for it
+                let all_connected = completed_piece
+                    .downloaders
+                    .iter()
+                    .all(|conn_id| connections.established_mut(*conn_id).is_some());
+                if all_connected {
+                    for conn_id in completed_piece.downloaders {
+                        let connection = &mut connections[conn_id];
                         connection.decrement_trust();
                         if instaban || connection.peer_untrusted() {
                             connection.pending_disconnect = Some(DisconnectReason::BadPeer);
