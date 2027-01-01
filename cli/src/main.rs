@@ -446,7 +446,11 @@ fn main() -> color_eyre::Result<()> {
             let info_hash_id = Id::from_bytes(state.info_hash()).wrap_err("Invalid info_hash")?;
             let mut torrent = Torrent::new(state);
             s.spawn(move || {
-                torrent.start(event_tx, cmd_rc, listener).unwrap();
+                if let Err(err) = torrent.start(event_tx, cmd_rc, listener) {
+                    ratatui::restore();
+                    eprintln!("Torrent stopped: {err}");
+                    std::process::exit(1);
+                }
             });
             s.spawn(move || {
                 dht_thread(

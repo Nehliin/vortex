@@ -308,26 +308,50 @@ fn event_error_handler<'state, Q: SubmissionQueue>(
                             .state()
                             .expect("must have initialized state before starting disk io");
                         if let Ok(buffer) = Rc::try_unwrap(data) {
-                            state.piece_buffer_pool.return_buffer(buffer);
+                            state.on_failed_write(piece_idx, buffer);
                         }
                         io.inflight_disk_ops -= 1;
+                        io.disk_write_error = Some(io::Error::from_raw_os_error(err_code));
                     }
                     EventType::DiskRead {
                         data,
                         piece_idx,
                         connection_idx,
+                        piece_offset,
+                        length,
                         ..
                     } => {
                         log::error!("{err_str} - Failed to read piece_idx from disk: {piece_idx}");
                         let state = state_ref
                             .state()
                             .expect("must have initialized state before starting disk io");
-                        if let Ok(buffer) = Rc::try_unwrap(data) {
-                            if let Some(connection) =
-                                connection_manager.established_mut(connection_idx)
-                            {
-                                connection.inflight_subpiece_reads -= 1;
+                        if let Some(connection) = connection_manager.established_mut(connection_idx)
+                        {
+                            connection.inflight_subpiece_reads -= 1;
+                            if connection.fast_ext {
+                                connection.reject_request(
+                                    piece_idx,
+                                    piece_offset,
+                                    length as i32,
+                                    state.config.max_reported_outstanding_requests as usize,
+                                );
                             }
+                        }
+                        // The request might be split across several files.
+                        for event in io.events.values_mut() {
+                            if let EventType::DiskRead {
+                                data: other_data,
+                                connection_idx,
+                                ..
+                            } = &mut event.typ
+                                && Rc::ptr_eq(other_data, &data)
+                            {
+                                // It's already rejected so the remaining reads
+                                // must not result in additional reject requests
+                                *connection_idx = ConnectionId::null();
+                            }
+                        }
+                        if let Ok(buffer) = Rc::try_unwrap(data) {
                             state.disk_read_pool.return_buffer(buffer);
                         }
                         io.inflight_disk_ops -= 1;
@@ -423,6 +447,9 @@ impl<'scope, 'state: 'scope> EventLoop {
                     &mut state_ref,
                     &mut event_tx,
                 );
+                if io.disk_write_error.is_some() {
+                    self.shut_down(&mut io, &mut connection_manager, &mut state_ref);
+                }
                 // All connections, including the ones that never established, are
                 // torn down before pausing or shutting down. Waiting for the map to
                 // empty means waiting for every socket to actually have been closed.
@@ -439,7 +466,10 @@ impl<'scope, 'state: 'scope> EventLoop {
                             }
                         };
                         log::info!("All connections closed, shutdown complete");
-                        break Ok(());
+                        break match io.disk_write_error.take() {
+                            Some(err) => Err(Error::Io(err)),
+                            None => Ok(()),
+                        };
                     }
                     EventLoopState::Pausing { listener_fd } if pause_ready => {
                         if event_tx.enqueue(TorrentEvent::Paused).is_err() {
@@ -659,6 +689,23 @@ impl<'scope, 'state: 'scope> EventLoop {
         }
     }
 
+    fn shut_down<Q: SubmissionQueue>(
+        &mut self,
+        io: &mut Io<Q>,
+        connection_manager: &mut ConnectionManager,
+        state_ref: &mut StateRef<'state>,
+    ) {
+        let listener_fd = match self.state {
+            EventLoopState::ShuttingDown { .. } => return,
+            EventLoopState::Paused { listener_fd } => listener_fd,
+            EventLoopState::Pausing { listener_fd }
+            | EventLoopState::Running { listener_fd, .. } => Some(listener_fd),
+        };
+        log::info!("Shutting down, closing all connections");
+        self.state = EventLoopState::ShuttingDown { listener_fd };
+        connection_manager.disconnect_all(io, state_ref);
+    }
+
     fn handle_commands<Q: SubmissionQueue>(
         &mut self,
         io: &mut Io<Q>,
@@ -742,17 +789,7 @@ impl<'scope, 'state: 'scope> EventLoop {
                     connection_manager.unban_peer(peer_ip);
                 }
                 Command::Stop => {
-                    if !matches!(self.state, EventLoopState::ShuttingDown { .. }) {
-                        log::info!("Shutdown requested, closing all connections");
-                        let listener_fd = match self.state {
-                            EventLoopState::ShuttingDown { listener_fd }
-                            | EventLoopState::Paused { listener_fd } => listener_fd,
-                            EventLoopState::Pausing { listener_fd }
-                            | EventLoopState::Running { listener_fd, .. } => Some(listener_fd),
-                        };
-                        self.state = EventLoopState::ShuttingDown { listener_fd };
-                        connection_manager.disconnect_all(io, state_ref);
-                    }
+                    self.shut_down(io, connection_manager, state_ref);
                     // Break out of the command loop for the potential of us being paused.
                     // It's the same reason `Resume` does. We can do this unconditionally
                     // since command left in the channel is for a torrent that is
@@ -846,8 +883,21 @@ impl<'scope, 'state: 'scope> EventLoop {
                     histogram.record(scheduled.elapsed().as_millis() as u32);
                 }
                 if let Ok(buffer) = Rc::try_unwrap(data) {
-                    // If we are here we have completed the piece
-                    torrent_state.complete_piece(piece_idx, connection_manager, event_tx, buffer);
+                    if io.disk_write_error.is_none() {
+                        // If we are here we have completed the piece
+                        torrent_state.complete_piece(
+                            piece_idx,
+                            connection_manager,
+                            event_tx,
+                            buffer,
+                        );
+                    } else {
+                        // Some write failed, we will be shutting down regardless but we don't trust
+                        // any pieces completed until then. This is fine since creating a new state
+                        // using `from_metadata_and_root` will synchronously check all pieces and hash them.
+                        // So if this was indeed successful it will be treated as such after restarting.
+                        torrent_state.on_failed_write(piece_idx, buffer);
+                    }
                 }
                 io.inflight_disk_ops -= 1;
             }
@@ -1182,6 +1232,7 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
 #[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
+    use crate::file_store::DiskOpType;
     use crate::peer_comm::peer_protocol::{
         HANDSHAKE_SIZE, PeerMessage, PeerMessageDecoder, parse_handshake, write_handshake,
     };
@@ -1287,14 +1338,30 @@ mod tests {
         let (command_tx, command_rc) = std::sync::mpsc::sync_channel(64);
         let mut event_q = Queue::<TorrentEvent, 512>::new();
         let (event_tx, mut event_rx) = event_q.split();
-        let (info_hash_tx, info_hash_rx) = std::sync::mpsc::channel();
+        let (setup_tx, setup_rx) = std::sync::mpsc::channel();
 
         std::thread::scope(|s| {
             s.spawn(move || {
                 let mut seeding_state = setup_seeding_test();
                 // Same as the number of requests sent at once below
                 seeding_state.config.max_reported_outstanding_requests = 4;
-                info_hash_tx.send(seeding_state.info_hash).unwrap();
+                let info_hash = seeding_state.info_hash;
+                let mut state_ref = seeding_state.as_ref();
+                let torrent_state = state_ref.state().unwrap();
+                let mut disk_ops = Vec::new();
+                torrent_state.file_store.queue_disk_operation(
+                    0,
+                    0,
+                    1,
+                    torrent_state.disk_read_pool.get_buffer(),
+                    DiskOpType::Write,
+                    &mut disk_ops,
+                );
+                let first_file = disk_ops.pop().unwrap();
+                setup_tx.send((info_hash, first_file.fd)).unwrap();
+                torrent_state
+                    .disk_read_pool
+                    .return_buffer(Rc::into_inner(first_file.buffer).unwrap());
                 let ring = IoUring::builder()
                     .setup_single_issuer()
                     .setup_defer_taskrun()
@@ -1305,7 +1372,7 @@ mod tests {
                     .run(ring, &mut seeding_state, event_tx, command_rc, listener)
                     .unwrap();
             });
-            let info_hash = info_hash_rx.recv().unwrap();
+            let (info_hash, first_file) = setup_rx.recv().unwrap();
             let port = loop {
                 if let Some(TorrentEvent::Running { port }) = event_rx.dequeue() {
                     break port;
@@ -1384,6 +1451,45 @@ mod tests {
                             "Missing or incorrect response, begin: {begin}, length: {length}"
                         );
                     }
+                }
+
+                // Make all reads from the first file fail
+                let write_only = std::fs::File::create("/dev/null").unwrap();
+                assert_ne!(
+                    unsafe { libc::dup2(write_only.as_raw_fd(), first_file) },
+                    -1
+                );
+                // More rounds than the request limit, failed reads must not count towards it
+                for _ in 0..5 {
+                    outgoing.clear();
+                    for begin in [0, SUBPIECE_SIZE] {
+                        PeerMessage::Request {
+                            index: 0,
+                            begin,
+                            length: SUBPIECE_SIZE,
+                        }
+                        .encode(&mut outgoing);
+                    }
+                    stream.write_all(&outgoing).unwrap();
+                    // Only the request that overlaps the first file is rejected, even though the
+                    // other files it overlaps can be read
+                    let mut responses = Vec::new();
+                    while responses.len() < 2 {
+                        let len = stream.read(&mut buf).unwrap();
+                        assert_ne!(len, 0, "Connection closed because of a read error");
+                        decoder.append_data(&buf[..len]);
+                        for message in decoder.by_ref() {
+                            match message.unwrap() {
+                                PeerMessage::Piece { begin, .. } => responses.push((begin, true)),
+                                PeerMessage::RejectRequest { begin, .. } => {
+                                    responses.push((begin, false))
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    responses.sort();
+                    assert_eq!(responses, [(0, false), (SUBPIECE_SIZE, true)]);
                 }
             });
             let result = peer.join();

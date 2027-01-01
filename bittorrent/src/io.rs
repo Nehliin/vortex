@@ -132,6 +132,8 @@ pub struct Io<Q> {
     pub read_ring: BufferRing,
     /// How many file operations are inflight in the kernel
     pub inflight_disk_ops: usize,
+    /// Set if a disk write fails, which makes the event loop shut down
+    pub disk_write_error: Option<io::Error>,
     /// The queued up disk operations. Owned here rather than by the
     /// FileStore so that FileStore can remain Send
     pub queued_disk_operations: Vec<DiskOp>,
@@ -154,6 +156,7 @@ impl<Q: SubmissionQueue> Io<Q> {
             )
             .unwrap(),
             inflight_disk_ops: 0,
+            disk_write_error: None,
             queued_disk_operations: Vec::with_capacity(32),
         }
     }
