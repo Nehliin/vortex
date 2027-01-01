@@ -484,18 +484,27 @@ impl InitializedState {
         self.pieces[index as usize].take_if(|_| self.piece_selector.has_downloaded(index as usize))
     }
 
-    pub(crate) fn discard_abandoned_pieces(&mut self, connections: &mut ConnectionManager) {
-        let mut abandoned: BitBox<u8, Msb0> = self.pieces.iter().map(Option::is_some).collect();
-        for (_, peer) in connections.iter_established_mut() {
-            for request in peer.inflight.iter().filter(|request| !request.released) {
-                abandoned.set(request.index as usize, false);
+    #[cfg(feature = "metrics")]
+    pub(crate) fn num_abandoned_pieces(&self) -> usize {
+        self.pieces
+            .iter()
+            .enumerate()
+            .filter(|(index, piece)| {
+                piece.is_some() && !self.piece_selector.is_piece_requested(*index)
+            })
+            .count()
+    }
+
+    /// Throw away the received parts of all matching pieces that nobody is downloading
+    pub(crate) fn discard_partial_pieces(&mut self, should_discard: impl Fn(&Piece) -> bool) {
+        for (index, piece) in self.pieces.iter_mut().enumerate() {
+            if let Some(piece) = piece.take_if(|piece| {
+                should_discard(piece) && !self.piece_selector.is_piece_requested(index)
+            }) {
+                log::debug!("Discarding partial piece: {index}");
+                self.piece_buffer_pool.return_buffer(piece.piece_data);
+                self.piece_selector.mark_not_received(index);
             }
-        }
-        for index in abandoned.iter_ones() {
-            log::warn!("Discarding abandoned piece: {index}");
-            let piece = self.pieces[index].take().unwrap();
-            self.piece_buffer_pool.return_buffer(piece.piece_data);
-            self.piece_selector.mark_not_received(index);
         }
     }
 

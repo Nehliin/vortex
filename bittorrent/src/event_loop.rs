@@ -623,8 +623,9 @@ impl<'scope, 'state: 'scope> EventLoop {
                 io.sq.sync();
             };
             if let Some(torrent_state) = state_ref.state() {
-                // Nobody is left to finish these
-                torrent_state.discard_abandoned_pieces(&mut connection_manager);
+                // Connection ids are only unique within a single run so the wrong peers would be
+                // blamed for these if the torrent is started again
+                torrent_state.discard_partial_pieces(|_| true);
             }
             io.read_ring.unregister(&submitter)?;
             result
@@ -1030,6 +1031,9 @@ fn report_tick_metrics(
             counter.absolute(torrent_state.piece_selector.total_completed() as u64);
             let gauge = metrics::gauge!("pieces_allocated");
             gauge.set(pieces_allocated as u32);
+            // Partially downloaded pieces that nobody is working on
+            let gauge = metrics::gauge!("pieces_abandoned");
+            gauge.set(torrent_state.num_abandoned_pieces() as u32);
             let gauge = metrics::gauge!("num_unchoked");
             gauge.set(torrent_state.num_unchoked);
         }
@@ -1148,9 +1152,6 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
             connection.network_stats.upload_throughput;
         connection.network_stats.download_throughput = 0;
         connection.network_stats.upload_throughput = 0;
-    }
-    if let Some(torrent_state) = torrent_state.state() {
-        torrent_state.discard_abandoned_pieces(connections);
     }
     let mut peer_metrics = Vec::with_capacity(connections.total_connections());
     // Fill up request queues, starting with the peers that have the most room
