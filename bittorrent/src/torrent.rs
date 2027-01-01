@@ -1,6 +1,5 @@
 use std::{
     cell::OnceCell,
-    collections::VecDeque,
     io::{self},
     net::{IpAddr, SocketAddr, SocketAddrV4, TcpListener},
     path::{Path, PathBuf},
@@ -19,7 +18,7 @@ use crate::{
 use crate::{determine_ip::DeterminedIp, file_store::FileStore};
 use crate::{
     file_store::DiskOp,
-    piece_selector::{DownloadedPiece, Piece, PieceSelector, SUBPIECE_SIZE, Subpiece},
+    piece_selector::{DownloadedPiece, Piece, PieceSelector, SUBPIECE_SIZE},
 };
 use ahash::HashSetExt;
 use bitvec::{boxed::BitBox, order::Msb0, vec::BitVec};
@@ -371,18 +370,6 @@ impl InitializedState {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn num_allocated(&self) -> usize {
-        self.pieces
-            .iter()
-            .filter(|piece| {
-                piece
-                    .as_ref()
-                    .is_some_and(|piece| !piece.holders.is_empty())
-            })
-            .count()
-    }
-
     #[inline]
     pub fn num_pieces(&self) -> usize {
         self.pieces.len()
@@ -420,11 +407,9 @@ impl InitializedState {
             }
         }
         for (conn_id, peer) in connections.iter_established_mut() {
-            if let Some(bitfield) = self.piece_selector.interesting_peer_pieces(conn_id)
-                && !bitfield.any()
-                && peer.is_interesting
-                && peer.queued.is_empty()
+            if peer.is_interesting
                 && peer.inflight.is_empty()
+                && !self.piece_selector.is_interesting(conn_id)
             {
                 // We are no longer interestead in this peer
                 peer.not_interested();
@@ -463,10 +448,7 @@ impl InitializedState {
                     pending_disk_operations,
                 );
             } else {
-                // Only need to mark this as not downloaded when it fails
-                // since otherwise it will be marked as completed and this is moot
-                self.piece_selector
-                    .mark_not_downloaded(completed_piece.index);
+                self.piece_selector.mark_not_received(completed_piece.index);
                 self.piece_buffer_pool.return_buffer(completed_piece.buffer);
                 log::error!("Piece hash didn't match expected hash!");
                 let instaban = completed_piece.downloaders.len() == 1;
@@ -478,70 +460,42 @@ impl InitializedState {
                         }
                     }
                 }
-                self.piece_selector
-                    .mark_not_allocated(completed_piece.index as i32);
-                // The piece is up for download again so it's interesting for every peer
-                // that has it, not only the one that completed it. Other peers might have
-                // downloaded it at the same time (endgame) or announced it since then
-                for (conn_id, peer) in connections
-                    .iter_established_mut()
-                    .filter(|(_, peer)| peer.pending_disconnect.is_none())
-                {
-                    let is_interesting = self
-                        .piece_selector
-                        .update_peer_piece_intrest(conn_id, completed_piece.index);
-                    if is_interesting && !peer.is_interesting {
-                        peer.interested();
-                    }
-                }
             }
         }
     }
 
-    // Allocates a piece and adds the connection as one of its holders
-    pub fn allocate_piece(&mut self, index: i32, conn_id: ConnectionId) -> VecDeque<Subpiece> {
-        log::debug!("Allocating piece: conn_id: {conn_id:?}, index: {index}");
-        self.piece_selector.mark_allocated(index, conn_id);
-        match &mut self.pieces[index as usize] {
-            Some(allocated_piece) => allocated_piece.allocate_remaining_subpieces(conn_id),
-            None => {
-                let length = self.piece_selector.piece_len(index);
-                let buffer = self.piece_buffer_pool.get_buffer();
-                let mut piece = Piece::new(index, length, buffer);
-                let subpieces = piece.allocate_remaining_subpieces(conn_id);
-                self.pieces[index as usize] = Some(piece);
-                subpieces
+    /// Store a received subpiece. Returns the piece if this was the last missing part of it
+    pub fn on_subpiece(
+        &mut self,
+        conn_id: ConnectionId,
+        index: i32,
+        begin: i32,
+        data: &[u8],
+    ) -> Option<Piece> {
+        if self.piece_selector.has_received(index, begin) {
+            // Happens in endgame mode when multiple peers race to complete the piece
+            log::debug!("Subpiece already received, index: {index}, begin: {begin}");
+            return None;
+        }
+        let piece = self.pieces[index as usize]
+            .get_or_insert_with(|| Piece::new(self.piece_buffer_pool.get_buffer()));
+        piece.on_subpiece(conn_id, begin, data);
+        self.piece_selector.mark_received(index, begin);
+        self.pieces[index as usize].take_if(|_| self.piece_selector.has_downloaded(index as usize))
+    }
+
+    pub(crate) fn discard_abandoned_pieces(&mut self, connections: &mut ConnectionManager) {
+        let mut abandoned: BitBox<u8, Msb0> = self.pieces.iter().map(Option::is_some).collect();
+        for (_, peer) in connections.iter_established_mut() {
+            for request in peer.inflight.iter().filter(|request| !request.released) {
+                abandoned.set(request.index as usize, false);
             }
         }
-    }
-
-    /// Whether the piece is currently allocated to `conn_id`
-    #[inline]
-    pub fn holds_piece(&self, index: i32, conn_id: ConnectionId) -> bool {
-        self.pieces[index as usize]
-            .as_ref()
-            .is_some_and(|piece| piece.holders.contains(&conn_id))
-    }
-
-    /// Release `conn_id`'s hold on the piece, freeing it once nobody holds it.
-    /// Releasing a piece the connection doesn't hold is a no-op so this is safe to call
-    /// repeatedly
-    pub fn deallocate_piece(&mut self, index: i32, conn_id: ConnectionId) {
-        log::debug!("Deallocating piece: conn_id: {conn_id:?}, index: {index}");
-        // Mark the piece as interesting again so it can be picked again
-        // if necessary
-        self.piece_selector
-            .update_peer_piece_intrest(conn_id, index as usize);
-        // The piece might have been mid hashing when a timeout is received
-        // (two separate peer) which causes to be completed whilst another peer
-        // tried to download it. It's fine
-        if let Some(piece) = self.pieces[index as usize]
-            .take_if(|piece| piece.release(conn_id) && piece.holders.is_empty())
-        {
-            log::debug!("Marked as not allocated: conn_id: {conn_id:?}, index: {index}");
-            self.piece_buffer_pool
-                .return_buffer(piece.into_downloaders_and_buffer().1);
-            self.piece_selector.mark_not_allocated(index);
+        for index in abandoned.iter_ones() {
+            log::warn!("Discarding abandoned piece: {index}");
+            let piece = self.pieces[index].take().unwrap();
+            self.piece_buffer_pool.return_buffer(piece.piece_data);
+            self.piece_selector.mark_not_received(index);
         }
     }
 

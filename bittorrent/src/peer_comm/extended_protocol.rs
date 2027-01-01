@@ -405,23 +405,22 @@ impl ExtensionProtocol for DontHaveExtension {
             ));
         }
 
-        let still_interested = torrent_state
+        torrent_state
             .piece_selector
             .peer_lost_piece(connection.conn_id, index as usize);
 
+        connection.release_piece(index, &mut torrent_state.piece_selector);
         if !connection.fast_ext {
+            // There won't be any rejects
             connection.clear_requests_for_piece(index);
-            connection.fill_request_queue();
-        } else {
-            connection.queued.retain(|s| s.index != index);
         }
-
-        torrent_state.deallocate_piece(index, connection.conn_id);
+        connection.fill_request_queue(&mut torrent_state.piece_selector);
 
         if connection.is_interesting
-            && !still_interested
-            && connection.queued.is_empty()
             && connection.inflight.is_empty()
+            && !torrent_state
+                .piece_selector
+                .is_interesting(connection.conn_id)
         {
             connection.not_interested();
         }

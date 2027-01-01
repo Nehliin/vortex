@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::ops::Range;
 
 use bitvec::{
     prelude::{BitBox, Msb0},
@@ -7,7 +7,7 @@ use bitvec::{
 use lava_torrent::torrent::v1::Torrent;
 #[cfg(test)]
 use rand::SeedableRng;
-use rand::{RngExt, rngs::SmallRng};
+use rand::{RngExt, rngs::SmallRng, seq::IndexedRandom};
 use slotmap::SecondaryMap;
 use smallvec::SmallVec;
 
@@ -33,23 +33,23 @@ pub struct Subpiece {
     pub index: i32,
     pub offset: i32,
     pub size: i32,
+    /// Set when we've given up on the request so that the subpiece can be requested from
+    /// someone else. The data is still accepted if it arrives.
+    pub released: bool,
 }
 
+/// A subpiece is either free, requested or received. A piece is downloaded when all of
+/// its subpieces are received and completed when the hash has been verified as well.
 pub struct PieceSelector {
-    //    strategy: T,
-    // Downloading -> 1 downloaded 0 = not downloaded (global)
-    downloaded_pieces: BitBox<u8, Msb0>,
-    // Allocated -> 1 allocated 0 = not allocated (global)
-    allocated_pieces: BitBox<u8, Msb0>,
+    // One bit per subpiece, set for the ones that can be requested. Never set for received
+    // subpieces. Subpieces that are neither free nor received are currently requested
+    free: BitBox<u8, Msb0>,
+    // One bit per subpiece
+    received: BitBox<u8, Msb0>,
     // Completed -> 1 completed 0 = not completed (global)
     completed_pieces: BitBox<u8, Msb0>,
-    // These are all pieces the peer have that we have yet to complete
-    // it should be kept up to date as the torrent is downloaded, completed
-    // pieces are "turned off" and Have messages only set a bit if we do not already
-    // have it. If a peer requests a piece it is also turned off here to prevent it being
-    // picked again. TODO: feels fragile
-    interesting_peer_pieces: SecondaryMap<ConnectionId, BitBox<u8, Msb0>>,
     peer_has_pieces: SecondaryMap<ConnectionId, BitBox<u8, Msb0>>,
+    subpieces_per_piece: usize,
     last_piece_length: u32,
     piece_length: u32,
     rng_gen: SmallRng,
@@ -57,10 +57,7 @@ pub struct PieceSelector {
 
 impl PieceSelector {
     pub fn new(torrent_info: &Torrent) -> Self {
-        let completed_pieces: BitBox<u8, Msb0> =
-            BitVec::repeat(false, torrent_info.pieces.len()).into();
-        let allocated_pieces = completed_pieces.clone();
-        let hashing_pieces = completed_pieces.clone();
+        let num_pieces = torrent_info.pieces.len();
         let piece_length = torrent_info.piece_length;
         let mut last_piece_length = torrent_info.length % piece_length;
         // if it's perfectly divisible the last piece size is the normal
@@ -68,14 +65,17 @@ impl PieceSelector {
         if last_piece_length == 0 {
             last_piece_length = piece_length;
         }
+        let subpieces_per_piece = (piece_length as usize).div_ceil(SUBPIECE_SIZE as usize);
+        let num_subpieces = num_pieces.saturating_sub(1) * subpieces_per_piece
+            + (last_piece_length as usize).div_ceil(SUBPIECE_SIZE as usize);
         Self {
-            downloaded_pieces: completed_pieces,
-            allocated_pieces,
-            completed_pieces: hashing_pieces,
+            free: BitVec::repeat(true, num_subpieces).into(),
+            received: BitVec::repeat(false, num_subpieces).into(),
+            completed_pieces: BitVec::repeat(false, num_pieces).into(),
+            peer_has_pieces: Default::default(),
+            subpieces_per_piece,
             last_piece_length: last_piece_length as u32,
             piece_length: piece_length as u32,
-            interesting_peer_pieces: Default::default(),
-            peer_has_pieces: Default::default(),
             #[cfg(not(test))]
             rng_gen: rand::make_rng(),
             #[cfg(test)]
@@ -85,202 +85,210 @@ impl PieceSelector {
 
     pub(crate) fn set_completed_bitfield(&mut self, completed_pieces: BitBox<u8, Msb0>) {
         assert_eq!(self.completed_pieces.len(), completed_pieces.len());
-        self.completed_pieces = completed_pieces.clone();
-        self.downloaded_pieces = completed_pieces;
+        for index in completed_pieces.iter_ones() {
+            let range = self.subpiece_range(index);
+            self.free[range.clone()].fill(false);
+            self.received[range].fill(true);
+        }
+        self.completed_pieces = completed_pieces;
     }
 
-    pub fn next_piece<'a>(
-        &mut self,
-        connection_id: ConnectionId,
-        endgame_mode: &mut bool,
-        excluded: impl IntoIterator<Item = &'a Subpiece>,
-    ) -> Option<i32> {
-        let interesting_pieces = self.interesting_peer_pieces.get(connection_id)?;
-        let mut pickable = !self.downloaded_pieces.clone() & interesting_pieces;
-        // Pieces that are already held
-        for subpiece in excluded {
-            pickable.set(subpiece.index as usize, false);
-        }
-        // due to lifetime issues
-        let first_pickable = pickable.first_one();
-        let unallocated_pickable = !self.allocated_pieces.clone() & pickable;
-
-        if unallocated_pickable.not_any() {
-            let pickable = first_pickable?;
-            // if we still have interesting pieces not completed we should enter endgame mode
-            // and pick one of those
-            log::debug!("Peer {connection_id:?} is entering endgame mode");
-            *endgame_mode = true;
-            return Some(pickable as i32);
-        }
-
-        let procentage_left =
-            self.downloaded_pieces.count_zeros() as f32 / self.downloaded_pieces.len() as f32;
-        if procentage_left > 0.95 {
-            for _ in 0..5 {
-                let index =
-                    (self.rng_gen.random::<f32>() * self.downloaded_pieces.len() as f32) as usize;
-                if unallocated_pickable[index] {
-                    *endgame_mode = false;
-                    return Some(index as i32);
-                }
-            }
-            log::warn!("Random piece selection failed");
-            let available_index = unallocated_pickable.first_one()?;
-            *endgame_mode = false;
-            Some(available_index as i32)
-        } else {
-            // Note: This won't count allocated piece but that should be fine
-            // Rarest first
-            let mut count = vec![0; unallocated_pickable.len()];
-            for available in unallocated_pickable.iter_ones() {
-                for peer_pieces in self.interesting_peer_pieces.values() {
-                    if peer_pieces[available] {
-                        count[available] += 1;
-                    }
-                }
-            }
-            let (rarest_index, _) = count
-                .into_iter()
-                .enumerate()
-                .filter(|(_pos, count)| count > &0)
-                .min_by_key(|(_pos, val)| *val)?;
-            *endgame_mode = false;
-            Some(rarest_index as i32)
-        }
+    /// The bits that belong to the piece in `free` and `received`
+    #[inline]
+    fn subpiece_range(&self, index: usize) -> Range<usize> {
+        let start = index * self.subpieces_per_piece;
+        start..(start + self.subpieces_per_piece).min(self.received.len())
     }
 
     #[inline]
-    pub fn bitfield_received(&self, connection_id: ConnectionId) -> bool {
-        self.interesting_peer_pieces.contains_key(connection_id)
+    fn subpiece_bit(&self, index: i32, offset: i32) -> usize {
+        index as usize * self.subpieces_per_piece + (offset / SUBPIECE_SIZE) as usize
     }
 
-    // Updates the interesting peer pieces and returns if the peer has any interesting pieces
-    pub fn peer_bitfield(
-        &mut self,
-        connection_id: ConnectionId,
-        peer_pieces: BitBox<u8, Msb0>,
-    ) -> bool {
-        let not_completed = !self.downloaded_pieces.clone();
-        let interesting_pieces = peer_pieces.clone() & not_completed;
-        let is_interesting = interesting_pieces.any();
-        self.interesting_peer_pieces
-            .insert(connection_id, interesting_pieces);
-        self.peer_has_pieces.insert(connection_id, peer_pieces);
-        is_interesting
-    }
-
-    // Updates the interesting peer pieces tracking and returns if the piece index was interesting
-    pub fn update_peer_piece_intrest(
-        &mut self,
-        connection_id: ConnectionId,
-        piece_index: usize,
-    ) -> bool {
-        let peer_has_piece = self
-            .peer_has_pieces
-            .get(connection_id)
-            .map(|bits| bits[piece_index])
-            .unwrap_or(false);
-
-        let is_interesting = !self.downloaded_pieces[piece_index] && peer_has_piece;
-        let entry = self
-            .interesting_peer_pieces
-            .entry(connection_id)
-            .expect("peer must remain in primary map");
-        entry
-            .and_modify(|pieces| pieces.set(piece_index, is_interesting))
-            .or_insert_with(|| {
-                let mut all_pieces: BitBox<u8, Msb0> =
-                    BitVec::repeat(false, self.downloaded_pieces.len()).into();
-                all_pieces.set(piece_index, is_interesting);
-                all_pieces
-            });
-        is_interesting
-    }
-
-    // All interesting peer pieces if a bitfield has been received
-    pub fn interesting_peer_pieces(
-        &self,
-        connection_id: ConnectionId,
-    ) -> Option<&BitBox<u8, Msb0>> {
-        self.interesting_peer_pieces.get(connection_id)
-    }
-
-    /// Record that a peer advertised having `piece_index` (Have message),
-    /// then recompute interest. Creates the peer's bitbox on first call.
-    pub fn peer_gained_piece(&mut self, connection_id: ConnectionId, piece_index: usize) -> bool {
-        let num_pieces = self.downloaded_pieces.len();
-        let bits = self
-            .peer_has_pieces
-            .entry(connection_id)
-            .expect("peer must remain in primary map")
-            .or_insert_with(|| BitVec::repeat(false, num_pieces).into());
-        bits.set(piece_index, true);
-        self.update_peer_piece_intrest(connection_id, piece_index)
-    }
-
-    /// Flip a peer's "interesting pieces" bitfield to reflect that the peer
-    /// no longer has `index`.
-    ///
-    /// This only clears the "interesting" bit. Pieces that are currently
-    /// allocated (and therefore not counted as interesting) are not affected.
-    ///
-    /// Returns `true` if the peer still has at least one piece we want.
-    pub fn peer_lost_piece(&mut self, connection_id: ConnectionId, index: usize) -> bool {
-        if let Some(has) = self.peer_has_pieces.get_mut(connection_id) {
-            has.set(index, false);
+    fn subpiece_from_bit(&self, bit: usize) -> Subpiece {
+        let index = (bit / self.subpieces_per_piece) as i32;
+        let offset = (bit % self.subpieces_per_piece) as i32 * SUBPIECE_SIZE;
+        Subpiece {
+            index,
+            offset,
+            size: self.subpiece_len(index, offset),
+            released: false,
         }
+    }
 
-        let Some(peer_pieces) = self.interesting_peer_pieces.get_mut(connection_id) else {
-            return false;
-        };
-        peer_pieces.set(index, false);
-        peer_pieces.any()
+    /// All subpieces have the same length except for the last one in a piece
+    #[inline]
+    pub fn subpiece_len(&self, index: i32, offset: i32) -> i32 {
+        SUBPIECE_SIZE.min(self.piece_len(index) as i32 - offset)
+    }
+
+    /// Request up to `max` free subpieces in the piece, in order
+    pub fn take_free(&mut self, index: i32, max: usize) -> impl Iterator<Item = Subpiece> {
+        let range = self.subpiece_range(index as usize);
+        std::iter::from_fn(move || {
+            let bit = range.start + self.free[range.clone()].first_one()?;
+            self.free.set(bit, false);
+            Some(self.subpiece_from_bit(bit))
+        })
+        .take(max)
+    }
+
+    // Can we request anything in the piece?
+    #[inline]
+    pub fn piece_has_free(&self, index: usize) -> bool {
+        self.free[self.subpiece_range(index)].any()
+    }
+
+    /// Everything the peer has is already requested, find a subpiece that is worth requesting from
+    /// this peer as well
+    pub fn endgame_subpiece(
+        &mut self,
+        connection_id: ConnectionId,
+        excluded: &[i32],
+    ) -> Option<Subpiece> {
+        let peer_pieces = self.peer_has_pieces.get(connection_id)?;
+        let requested: Vec<usize> = self
+            .completed_pieces
+            .iter_zeros()
+            .filter(|index| peer_pieces[*index] && !excluded.contains(&(*index as i32)))
+            .flat_map(|index| self.subpiece_range(index))
+            .filter(|bit| !self.free[*bit] && !self.received[*bit])
+            .collect();
+        // Pick randomly to prevent everyone requesting the same piece
+        let bit = *requested.choose(&mut self.rng_gen)?;
+        Some(self.subpiece_from_bit(bit))
+    }
+
+    // Find the piece the peer should be requesting from skipping the excluded list
+    pub fn find_piece(&mut self, connection_id: ConnectionId, excluded: &[i32]) -> Option<i32> {
+        let peer_pieces = self.peer_has_pieces.get(connection_id)?;
+        let num_pieces = self.completed_pieces.len();
+        // Start out with random pieces to quickly get something that others don't have
+        if (self.completed_pieces.count_ones() as f32) < num_pieces as f32 * 0.05 {
+            for _ in 0..5 {
+                let index = self.rng_gen.random_range(0..num_pieces);
+                if peer_pieces[index]
+                    && self.free[self.subpiece_range(index)].all()
+                    && !excluded.contains(&(index as i32))
+                {
+                    return Some(index as i32);
+                }
+            }
+        }
+        // Rarest first but only help out with pieces other peers are
+        // working on if there is nothing else do request
+        peer_pieces
+            .iter_ones()
+            .filter(|index| self.piece_has_free(*index) && !excluded.contains(&(*index as i32)))
+            .min_by_key(|index| (self.is_piece_requested(*index), self.num_peers_with_piece(*index)))
+            .map(|index| index as i32)
+    }
+
+    fn num_peers_with_piece(&self, index: usize) -> usize {
+        self.peer_has_pieces
+            .values()
+            .filter(|peer_pieces| peer_pieces[index])
+            .count()
+    }
+
+    /// Give up on a request so that the subpiece can be requested from other peers. This
+    /// is a no-op if the request already has been released
+    pub fn release(&mut self, subpiece: &mut Subpiece) {
+        if std::mem::replace(&mut subpiece.released, true) {
+            return;
+        }
+        let bit = self.subpiece_bit(subpiece.index, subpiece.offset);
+        // It might have been received from another peer
+        self.free.set(bit, !self.received[bit]);
+    }
+
+    #[inline]
+    pub fn has_received(&self, index: i32, offset: i32) -> bool {
+        self.received[self.subpiece_bit(index, offset)]
+    }
+
+    pub fn mark_received(&mut self, index: i32, offset: i32) {
+        let bit = self.subpiece_bit(index, offset);
+        debug_assert!(!self.received[bit]);
+        self.received.set(bit, true);
+        self.free.set(bit, false);
+    }
+
+    /// Forget the received parts of a piece, it has to be downloaded from scratch. Nothing in it
+    /// may be requested.
+    pub fn mark_not_received(&mut self, index: usize) {
+        debug_assert!(!self.completed_pieces[index]);
+        debug_assert!(!self.is_piece_requested(index));
+        let range = self.subpiece_range(index);
+        self.free[range.clone()].fill(true);
+        self.received[range].fill(false);
     }
 
     #[inline]
     pub fn mark_complete(&mut self, index: usize) {
         debug_assert!(!self.completed_pieces[index]);
-        debug_assert!(self.downloaded_pieces[index]);
+        debug_assert!(self.has_downloaded(index));
         self.completed_pieces.set(index, true);
-        self.allocated_pieces.set(index, false);
-        // The piece is no longer interesting if we've completed it
-        for interesting_pieces in self.interesting_peer_pieces.values_mut() {
-            interesting_pieces.set(index, false);
+    }
+
+    #[inline]
+    pub fn bitfield_received(&self, connection_id: ConnectionId) -> bool {
+        self.peer_has_pieces.contains_key(connection_id)
+    }
+
+    /// Set all the pieces the peer has, returns if any of them are interesting
+    pub fn peer_bitfield(
+        &mut self,
+        connection_id: ConnectionId,
+        peer_pieces: BitBox<u8, Msb0>,
+    ) -> bool {
+        self.peer_has_pieces.insert(connection_id, peer_pieces);
+        self.is_interesting(connection_id)
+    }
+
+    /// Does the peer have any piece that we've yet to complete?
+    pub fn is_interesting(&self, connection_id: ConnectionId) -> bool {
+        self.peer_has_pieces
+            .get(connection_id)
+            .is_some_and(|peer_pieces| {
+                peer_pieces
+                    .domain()
+                    .zip(self.completed_pieces.domain())
+                    .any(|(has, completed)| has & !completed != 0)
+            })
+    }
+
+    #[inline]
+    pub fn peer_has_piece(&self, connection_id: ConnectionId, index: usize) -> bool {
+        self.peer_has_pieces
+            .get(connection_id)
+            .and_then(|peer_pieces| peer_pieces.get(index))
+            .is_some_and(|has_piece| *has_piece)
+    }
+
+    /// Record that a peer advertised having `piece_index` (Have message),
+    /// returns if the piece is interesting. Creates the peer's bitbox on first call.
+    pub fn peer_gained_piece(&mut self, connection_id: ConnectionId, piece_index: usize) -> bool {
+        let num_pieces = self.completed_pieces.len();
+        let peer_pieces = self
+            .peer_has_pieces
+            .entry(connection_id)
+            .expect("peer must remain in primary map")
+            .or_insert_with(|| BitVec::repeat(false, num_pieces).into());
+        peer_pieces.set(piece_index, true);
+        !self.completed_pieces[piece_index]
+    }
+
+    /// Record that the peer no longer has `piece_index`
+    pub fn peer_lost_piece(&mut self, connection_id: ConnectionId, piece_index: usize) {
+        if let Some(peer_pieces) = self.peer_has_pieces.get_mut(connection_id) {
+            peer_pieces.set(piece_index, false);
         }
     }
 
-    #[inline]
-    pub fn mark_downloaded(&mut self, index: usize) {
-        debug_assert!(!self.downloaded_pieces[index]);
-        debug_assert!(!self.completed_pieces[index]);
-        self.downloaded_pieces.set(index, true);
-    }
-
-    #[inline]
-    pub fn mark_not_downloaded(&mut self, index: usize) {
-        debug_assert!(self.downloaded_pieces[index]);
-        debug_assert!(!self.completed_pieces[index]);
-        self.downloaded_pieces.set(index, false);
-    }
-
-    #[inline]
-    pub fn mark_allocated(&mut self, index: i32, connection_id: ConnectionId) {
-        let index = index as usize;
-        self.allocated_pieces.set(index, true);
-        // Mark this as no longer interesting to prevent it from being repicked.
-        // If this is rejected we can mark it as interesting again when deallocating
-        let interesting_pieces = &mut self.interesting_peer_pieces.get_mut(connection_id).unwrap();
-        let old = interesting_pieces.replace(index, false);
-        // Must have been interesting to this peer before allocating it
-        debug_assert!(old);
-    }
-
-    #[inline]
-    pub fn mark_not_allocated(&mut self, index: i32) {
-        let index = index as usize;
-        debug_assert!(self.allocated_pieces[index]);
-        self.allocated_pieces.set(index, false);
+    /// Forget which pieces the peer has. Doesn't release its requests
+    pub fn remove_peer(&mut self, connection_id: ConnectionId) {
+        self.peer_has_pieces.remove(connection_id);
     }
 
     #[inline]
@@ -307,7 +315,7 @@ impl PieceSelector {
 
     #[inline]
     pub fn has_downloaded(&self, index: usize) -> bool {
-        self.downloaded_pieces[index]
+        self.received[self.subpiece_range(index)].all()
     }
 
     #[inline]
@@ -316,23 +324,38 @@ impl PieceSelector {
     }
 
     #[inline]
-    pub fn is_allocated(&self, index: usize) -> bool {
-        self.allocated_pieces[index]
-    }
-
-    #[inline]
     pub fn total_completed(&self) -> usize {
         self.completed_pieces.count_ones()
     }
 
     #[inline]
-    pub fn total_allocated(&self) -> usize {
-        self.allocated_pieces.count_ones()
+    pub fn is_in_progress(&self, index: usize) -> bool {
+        !self.completed_pieces[index] && !self.free[self.subpiece_range(index)].all()
+    }
+
+    pub fn total_in_progress(&self) -> usize {
+        (0..self.completed_pieces.len())
+            .filter(|index| self.is_in_progress(*index))
+            .count()
+    }
+
+    #[inline]
+    pub fn is_piece_requested(&self, index: usize) -> bool {
+        let range = self.subpiece_range(index);
+        let num_received = self.received[range.clone()].count_ones();
+        self.free[range.clone()].count_ones() + num_received < range.len()
+    }
+
+    #[cfg(test)]
+    pub fn total_requested(&self) -> usize {
+        (0..self.completed_pieces.len())
+            .filter(|index| self.is_piece_requested(*index))
+            .count()
     }
 
     #[inline]
     pub fn piece_len(&self, index: i32) -> u32 {
-        if index == (self.downloaded_pieces.len() as i32 - 1) {
+        if index == (self.completed_pieces.len() as i32 - 1) {
             self.last_piece_length
         } else {
             self.piece_length
@@ -342,11 +365,6 @@ impl PieceSelector {
     #[inline]
     pub fn avg_piece_length(&self) -> u32 {
         self.piece_length
-    }
-
-    #[inline]
-    pub fn avg_num_subpieces(&self) -> u32 {
-        self.piece_length / SUBPIECE_SIZE as u32
     }
 }
 
@@ -359,63 +377,30 @@ pub struct DownloadedPiece {
 }
 
 #[derive(Debug)]
-// TODO flatten this
 pub struct Piece {
-    pub index: i32,
-    // Contains only completed subpieces
-    pub completed_subpieces: BitBox,
-    pub last_subpiece_length: i32,
     // Contains the piece data, will be sized as like the average piece size
     pub piece_data: Buffer,
-    /// Connections the piece is currently allocated to. A connection is in here
-    /// at most once, which makes releasing a piece idempotent per connection.
-    pub holders: SmallVec<ConnectionId, 5>,
     /// Connections that contributed bytes to the piece, used to assign blame
-    /// on hash failures. Unlike `holders` it's never shrunk.
+    /// on hash failures.
     pub downloaders: SmallVec<ConnectionId, 5>,
 }
 
 impl Piece {
-    pub fn new(index: i32, lenght: u32, piece_view: Buffer) -> Self {
-        assert!(lenght > 0, "Piece lenght must be non zero");
-        let last_subpiece_length = if lenght as i32 % SUBPIECE_SIZE == 0 {
-            SUBPIECE_SIZE
-        } else {
-            lenght as i32 % SUBPIECE_SIZE
-        };
-        let subpieces =
-            (lenght / SUBPIECE_SIZE as u32) + u32::from(last_subpiece_length != SUBPIECE_SIZE);
-        let completed_subpieces: BitBox = (0..subpieces).map(|_| false).collect();
+    pub fn new(piece_data: Buffer) -> Self {
         Self {
-            index,
-            completed_subpieces,
-            last_subpiece_length,
-            piece_data: piece_view,
-            holders: Default::default(),
+            piece_data,
             downloaders: Default::default(),
         }
     }
 
-    /// Adds `conn_id` as a holder of this piece and returns all remaining subpieces
-    /// to download
-    pub fn allocate_remaining_subpieces(&mut self, conn_id: ConnectionId) -> VecDeque<Subpiece> {
-        let mut deque = VecDeque::with_capacity(self.completed_subpieces.len());
-        let last_subpiece_index = self.completed_subpieces.len() - 1;
-        // Do we need to adjust the piece size of the last subpiece?
-        let mut last_is_last_index = false;
-
-        for subpiece_index in self.completed_subpieces.iter_zeros() {
-            deque.push_back(Subpiece {
-                index: self.index,
-                offset: SUBPIECE_SIZE * subpiece_index as i32,
-                size: SUBPIECE_SIZE,
-            });
-            last_is_last_index = subpiece_index == last_subpiece_index;
+    pub fn on_subpiece(&mut self, conn_id: ConnectionId, begin: i32, data: &[u8]) {
+        if !self.downloaders.contains(&conn_id) {
+            self.downloaders.push(conn_id);
         }
-        if last_is_last_index {
-            // will never panic
-            let last_subpiece = deque.back_mut().unwrap();
-            last_subpiece.size = self.last_subpiece_length;
+        let begin = begin as usize;
+        self.piece_data.raw_mut_slice()[begin..(begin + data.len())].copy_from_slice(data);
+    }
+}
         }
         // TODO should this be done if deque is empty??
         debug_assert!(!self.holders.contains(&conn_id));
