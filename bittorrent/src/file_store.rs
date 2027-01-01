@@ -58,7 +58,7 @@ impl File {
                     size as i64 - current_size as i64,
                 );
                 if res != 0 {
-                    panic!("Failed to fallocate");
+                    return Err(io::Error::last_os_error());
                 }
             }
         }
