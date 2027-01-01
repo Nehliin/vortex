@@ -1232,6 +1232,7 @@ pub(crate) fn tick<'scope, 'state: 'scope>(
 #[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
+    use crate::file_store::DiskOpType;
     use crate::peer_comm::peer_protocol::{
         HANDSHAKE_SIZE, PeerMessage, PeerMessageDecoder, parse_handshake, write_handshake,
     };
@@ -1337,14 +1338,30 @@ mod tests {
         let (command_tx, command_rc) = std::sync::mpsc::sync_channel(64);
         let mut event_q = Queue::<TorrentEvent, 512>::new();
         let (event_tx, mut event_rx) = event_q.split();
-        let (info_hash_tx, info_hash_rx) = std::sync::mpsc::channel();
+        let (setup_tx, setup_rx) = std::sync::mpsc::channel();
 
         std::thread::scope(|s| {
             s.spawn(move || {
                 let mut seeding_state = setup_seeding_test();
                 // Same as the number of requests sent at once below
                 seeding_state.config.max_reported_outstanding_requests = 4;
-                info_hash_tx.send(seeding_state.info_hash).unwrap();
+                let info_hash = seeding_state.info_hash;
+                let mut state_ref = seeding_state.as_ref();
+                let torrent_state = state_ref.state().unwrap();
+                let mut disk_ops = Vec::new();
+                torrent_state.file_store.queue_disk_operation(
+                    0,
+                    0,
+                    1,
+                    torrent_state.disk_read_pool.get_buffer(),
+                    DiskOpType::Write,
+                    &mut disk_ops,
+                );
+                let first_file = disk_ops.pop().unwrap();
+                setup_tx.send((info_hash, first_file.fd)).unwrap();
+                torrent_state
+                    .disk_read_pool
+                    .return_buffer(Rc::into_inner(first_file.buffer).unwrap());
                 let ring = IoUring::builder()
                     .setup_single_issuer()
                     .setup_defer_taskrun()
@@ -1355,7 +1372,7 @@ mod tests {
                     .run(ring, &mut seeding_state, event_tx, command_rc, listener)
                     .unwrap();
             });
-            let info_hash = info_hash_rx.recv().unwrap();
+            let (info_hash, first_file) = setup_rx.recv().unwrap();
             let port = loop {
                 if let Some(TorrentEvent::Running { port }) = event_rx.dequeue() {
                     break port;
@@ -1434,6 +1451,45 @@ mod tests {
                             "Missing or incorrect response, begin: {begin}, length: {length}"
                         );
                     }
+                }
+
+                // Make all reads from the first file fail
+                let write_only = std::fs::File::create("/dev/null").unwrap();
+                assert_ne!(
+                    unsafe { libc::dup2(write_only.as_raw_fd(), first_file) },
+                    -1
+                );
+                // More rounds than the request limit, failed reads must not count towards it
+                for _ in 0..5 {
+                    outgoing.clear();
+                    for begin in [0, SUBPIECE_SIZE] {
+                        PeerMessage::Request {
+                            index: 0,
+                            begin,
+                            length: SUBPIECE_SIZE,
+                        }
+                        .encode(&mut outgoing);
+                    }
+                    stream.write_all(&outgoing).unwrap();
+                    // Only the request that overlaps the first file is rejected, even though the
+                    // other files it overlaps can be read
+                    let mut responses = Vec::new();
+                    while responses.len() < 2 {
+                        let len = stream.read(&mut buf).unwrap();
+                        assert_ne!(len, 0, "Connection closed because of a read error");
+                        decoder.append_data(&buf[..len]);
+                        for message in decoder.by_ref() {
+                            match message.unwrap() {
+                                PeerMessage::Piece { begin, .. } => responses.push((begin, true)),
+                                PeerMessage::RejectRequest { begin, .. } => {
+                                    responses.push((begin, false))
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    responses.sort();
+                    assert_eq!(responses, [(0, false), (SUBPIECE_SIZE, true)]);
                 }
             });
             let result = peer.join();
