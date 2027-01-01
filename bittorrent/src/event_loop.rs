@@ -308,9 +308,10 @@ fn event_error_handler<'state, Q: SubmissionQueue>(
                             .state()
                             .expect("must have initialized state before starting disk io");
                         if let Ok(buffer) = Rc::try_unwrap(data) {
-                            state.piece_buffer_pool.return_buffer(buffer);
+                            state.on_failed_write(piece_idx, buffer);
                         }
                         io.inflight_disk_ops -= 1;
+                        io.disk_write_error = Some(io::Error::from_raw_os_error(err_code));
                     }
                     EventType::DiskRead {
                         data,
@@ -446,6 +447,9 @@ impl<'scope, 'state: 'scope> EventLoop {
                     &mut state_ref,
                     &mut event_tx,
                 );
+                if io.disk_write_error.is_some() {
+                    self.shut_down(&mut io, &mut connection_manager, &mut state_ref);
+                }
                 // All connections, including the ones that never established, are
                 // torn down before pausing or shutting down. Waiting for the map to
                 // empty means waiting for every socket to actually have been closed.
@@ -462,7 +466,10 @@ impl<'scope, 'state: 'scope> EventLoop {
                             }
                         };
                         log::info!("All connections closed, shutdown complete");
-                        break Ok(());
+                        break match io.disk_write_error.take() {
+                            Some(err) => Err(Error::Io(err)),
+                            None => Ok(()),
+                        };
                     }
                     EventLoopState::Pausing { listener_fd } if pause_ready => {
                         if event_tx.enqueue(TorrentEvent::Paused).is_err() {
@@ -682,6 +689,23 @@ impl<'scope, 'state: 'scope> EventLoop {
         }
     }
 
+    fn shut_down<Q: SubmissionQueue>(
+        &mut self,
+        io: &mut Io<Q>,
+        connection_manager: &mut ConnectionManager,
+        state_ref: &mut StateRef<'state>,
+    ) {
+        let listener_fd = match self.state {
+            EventLoopState::ShuttingDown { .. } => return,
+            EventLoopState::Paused { listener_fd } => listener_fd,
+            EventLoopState::Pausing { listener_fd }
+            | EventLoopState::Running { listener_fd, .. } => Some(listener_fd),
+        };
+        log::info!("Shutting down, closing all connections");
+        self.state = EventLoopState::ShuttingDown { listener_fd };
+        connection_manager.disconnect_all(io, state_ref);
+    }
+
     fn handle_commands<Q: SubmissionQueue>(
         &mut self,
         io: &mut Io<Q>,
@@ -765,17 +789,7 @@ impl<'scope, 'state: 'scope> EventLoop {
                     connection_manager.unban_peer(peer_ip);
                 }
                 Command::Stop => {
-                    if !matches!(self.state, EventLoopState::ShuttingDown { .. }) {
-                        log::info!("Shutdown requested, closing all connections");
-                        let listener_fd = match self.state {
-                            EventLoopState::ShuttingDown { listener_fd }
-                            | EventLoopState::Paused { listener_fd } => listener_fd,
-                            EventLoopState::Pausing { listener_fd }
-                            | EventLoopState::Running { listener_fd, .. } => Some(listener_fd),
-                        };
-                        self.state = EventLoopState::ShuttingDown { listener_fd };
-                        connection_manager.disconnect_all(io, state_ref);
-                    }
+                    self.shut_down(io, connection_manager, state_ref);
                     // Break out of the command loop for the potential of us being paused.
                     // It's the same reason `Resume` does. We can do this unconditionally
                     // since command left in the channel is for a torrent that is
@@ -869,8 +883,21 @@ impl<'scope, 'state: 'scope> EventLoop {
                     histogram.record(scheduled.elapsed().as_millis() as u32);
                 }
                 if let Ok(buffer) = Rc::try_unwrap(data) {
-                    // If we are here we have completed the piece
-                    torrent_state.complete_piece(piece_idx, connection_manager, event_tx, buffer);
+                    if io.disk_write_error.is_none() {
+                        // If we are here we have completed the piece
+                        torrent_state.complete_piece(
+                            piece_idx,
+                            connection_manager,
+                            event_tx,
+                            buffer,
+                        );
+                    } else {
+                        // Some write failed, we will be shutting down regardless but we don't trust
+                        // any pieces completed until then. This is fine since creating a new state
+                        // using `from_metadata_and_root` will synchronously check all pieces and hash them.
+                        // So if this was indeed successful it will be treated as such after restarting.
+                        torrent_state.on_failed_write(piece_idx, buffer);
+                    }
                 }
                 io.inflight_disk_ops -= 1;
             }
