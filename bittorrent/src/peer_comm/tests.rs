@@ -25,7 +25,7 @@ use crate::{
 };
 
 use super::{
-    peer_connection::PeerConnection,
+    peer_connection::{MAX_QUEUED_REJECTS, PeerConnection},
     peer_protocol::{HANDSHAKE_SIZE, PeerMessage},
 };
 
@@ -3676,6 +3676,110 @@ fn request_message_queues_disk_reads() {
         );
         assert_eq!(pending_disk_operations.len(), 1);
         assert_eq!(pending_disk_operations[0].operation_len, 100);
+    });
+}
+
+#[test]
+fn requests_above_outstanding_limit_are_rejected() {
+    let mut download_state = setup_seeding_test();
+    download_state.config.max_reported_outstanding_requests = 2;
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        state_ref.state().unwrap().disk_read_pool.stop_tracking();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        let peer = &mut connections[key];
+        peer.unchoke(state_ref.state().unwrap());
+
+        let request = PeerMessage::Request {
+            index: 1,
+            begin: 0,
+            length: SUBPIECE_SIZE,
+        };
+        let reject = PeerMessage::RejectRequest {
+            index: 1,
+            begin: 0,
+            length: SUBPIECE_SIZE,
+        };
+        for _ in 0..3 {
+            peer.handle_message(
+                request.clone(),
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+        }
+        // Only the last one is above the limit
+        assert_eq!(pending_disk_operations.len(), 2);
+        assert_eq!(peer.inflight_subpiece_reads, 2);
+        assert_eq!(peer.outgoing_msgs_buffer.last(), Some(&reject));
+        pending_disk_operations.clear();
+
+        // The requests are still outstanding when the data has been read but not sent
+        peer.inflight_subpiece_reads = 0;
+        for _ in 0..2 {
+            peer.send_piece(1, 0, vec![3; SUBPIECE_SIZE as usize].into());
+        }
+        peer.handle_message(
+            request.clone(),
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        assert!(pending_disk_operations.is_empty());
+        assert_eq!(peer.outgoing_msgs_buffer.last(), Some(&reject));
+
+        // The event loop clears the buffer when the messages are sent
+        peer.outgoing_msgs_buffer.clear();
+        peer.handle_message(request, &mut state_ref, &mut pending_disk_operations, scope);
+        assert_eq!(pending_disk_operations.len(), 1);
+        assert!(peer.outgoing_msgs_buffer.is_empty());
+        assert!(peer.pending_disconnect.is_none());
+    });
+}
+
+#[test]
+fn disconnects_peer_with_too_many_queued_rejects() {
+    let mut download_state = setup_seeding_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        state_ref.state().unwrap().disk_read_pool.stop_tracking();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        let peer = &mut connections[key];
+        peer.unchoke(state_ref.state().unwrap());
+        peer.outgoing_msgs_buffer.clear();
+
+        let limit = state_ref.config.max_reported_outstanding_requests as usize;
+        // Nothing is sent to the peer in between
+        for i in 0..limit + MAX_QUEUED_REJECTS + 100 {
+            assert_eq!(
+                peer.pending_disconnect.is_some(),
+                i > limit + MAX_QUEUED_REJECTS,
+                "after {i} requests"
+            );
+            peer.handle_message(
+                PeerMessage::Request {
+                    index: 1,
+                    begin: 0,
+                    length: SUBPIECE_SIZE,
+                },
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+        }
+        assert!(matches!(
+            peer.pending_disconnect,
+            Some(DisconnectReason::ProtocolError(_))
+        ));
+        // Stops growing even though the peer hasn't been disconnected yet
+        assert_eq!(pending_disk_operations.len(), limit);
+        assert_eq!(peer.outgoing_msgs_buffer.len(), MAX_QUEUED_REJECTS);
     });
 }
 
