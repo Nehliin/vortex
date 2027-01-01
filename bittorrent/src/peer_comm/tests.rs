@@ -11,12 +11,12 @@ use serde::Deserialize;
 
 use crate::{
     connection_manager::{ConnectionId, ConnectionManager},
-    event_loop::{EventType, tick},
+    event_loop::{EventType, conn_parse_and_handle_msgs, tick},
     file_store::{DiskOp, DiskOpType},
     io::{BackloggedSubmissionQueue, Io, SubmissionQueue},
     peer_comm::{extended_protocol::MetadataMessage, peer_connection::DisconnectReason},
     peer_protocol::PeerId,
-    piece_selector::{SUBPIECE_SIZE, Subpiece},
+    piece_selector::{PieceSelector, SUBPIECE_SIZE, Subpiece},
     test_utils::{
         generate_peer, setup_seeding_test, setup_test, setup_test_with_large_metadata,
         setup_uninitialized_test, setup_uninitialized_test_with_metadata_size,
@@ -53,6 +53,85 @@ impl SubmissionQueue for MockSubmissionQueue {
     ) -> Result<(), io_uring::squeue::PushError> {
         Ok(())
     }
+}
+
+/// Request everything that is left of a piece from the peer, regardless of what would have been
+/// picked for it and how much it can handle. If other peers already have requested the piece
+/// this will race them, as in endgame mode.
+#[track_caller]
+fn request_piece(peer: &mut PeerConnection, torrent_state: &mut InitializedState, index: i32) {
+    let piece_selector = &mut torrent_state.piece_selector;
+    assert!(piece_selector.peer_has_piece(peer.conn_id, index as usize));
+    piece_selector.take_free(index, usize::MAX).for_each(drop);
+    let piece_len = piece_selector.piece_len(index) as i32;
+    for offset in (0..piece_len).step_by(SUBPIECE_SIZE as usize) {
+        if !piece_selector.has_received(index, offset) {
+            peer.push_subpiece_request(Subpiece {
+                index,
+                offset,
+                size: piece_selector.subpiece_len(index, offset),
+                released: false,
+            });
+        }
+    }
+    peer.requesting_from = Some(index);
+}
+
+/// Request the next piece that would have been picked for the peer in its entirety
+fn request_next_piece(
+    peer: &mut PeerConnection,
+    torrent_state: &mut InitializedState,
+) -> Option<i32> {
+    let index = torrent_state.piece_selector.find_piece(peer.conn_id, &[])?;
+    request_piece(peer, torrent_state, index);
+    Some(index)
+}
+
+/// Pretend that an entire piece has been received
+fn receive_piece(piece_selector: &mut PieceSelector, index: usize) {
+    let piece_len = piece_selector.piece_len(index as i32) as i32;
+    for offset in (0..piece_len).step_by(SUBPIECE_SIZE as usize) {
+        piece_selector.mark_received(index as i32, offset);
+    }
+}
+
+/// Answer a request with valid data
+fn deliver<'scope, 'state: 'scope>(
+    peer: &mut PeerConnection,
+    subpiece: Subpiece,
+    state_ref: &mut torrent::StateRef<'state>,
+    pending_disk_operations: &mut Vec<DiskOp>,
+    scope: &rayon::Scope<'scope>,
+) {
+    peer.handle_message(
+        PeerMessage::Piece {
+            index: subpiece.index,
+            begin: subpiece.offset,
+            data: vec![3; subpiece.size as usize].into(),
+        },
+        state_ref,
+        pending_disk_operations,
+        scope,
+    );
+}
+
+fn reject<'scope, 'state: 'scope>(
+    peer: &mut PeerConnection,
+    subpiece: Subpiece,
+    state_ref: &mut torrent::StateRef<'state>,
+    pending_disk_operations: &mut Vec<DiskOp>,
+    scope: &rayon::Scope<'scope>,
+) {
+    peer.handle_message(
+        PeerMessage::RejectRequest {
+            index: subpiece.index,
+            begin: subpiece.offset,
+            length: subpiece.size,
+        },
+        state_ref,
+        pending_disk_operations,
+        scope,
+    );
 }
 
 #[track_caller]
@@ -253,8 +332,7 @@ fn fast_ext_have_all() {
                 assert!(
                     torrent_state
                         .piece_selector
-                        .interesting_peer_pieces(connections[key_a].conn_id)
-                        .unwrap()[piece_id]
+                        .peer_has_piece(connections[key_a].conn_id, piece_id)
                 );
             }
         }
@@ -319,9 +397,7 @@ fn fast_ext_have_none() {
         assert!(
             !torrent_state
                 .piece_selector
-                .interesting_peer_pieces(connections[key_a].conn_id)
-                .unwrap()
-                .any()
+                .is_interesting(connections[key_a].conn_id)
         );
         // Peers that do not state they support fast_ext are disconnected
         let key_b = connections.insert_established_with_key(|k| generate_peer(false, k));
@@ -367,19 +443,9 @@ fn have() {
             let torrent_state = state_ref.state().unwrap();
             for piece_id in 0..num_pieces {
                 if piece_id == 7 {
-                    assert!(
-                        torrent_state
-                            .piece_selector
-                            .interesting_peer_pieces(key_a)
-                            .unwrap()[piece_id]
-                    );
+                    assert!(torrent_state.piece_selector.peer_has_piece(key_a, piece_id));
                 } else {
-                    assert!(
-                        !torrent_state
-                            .piece_selector
-                            .interesting_peer_pieces(key_a)
-                            .unwrap()[piece_id]
-                    );
+                    assert!(!torrent_state.piece_selector.peer_has_piece(key_a, piece_id));
                 }
             }
         }
@@ -392,18 +458,17 @@ fn have() {
         );
         assert!(connections[key_a].outgoing_msgs_buffer.is_empty());
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key_a]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
+        let index = request_next_piece(&mut connections[key_a], torrent_state).unwrap();
         assert_eq!(index, 7);
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key_a);
-        connections[key_a].append_and_fill(&mut subpieces);
 
         let key_b = connections.insert_established_with_key(|k| generate_peer(true, k));
         assert!(!connections[key_b].is_interesting);
         let torrent_state = state_ref.state().unwrap();
-        assert!(torrent_state.piece_selector.is_allocated(index as usize));
+        assert!(
+            torrent_state
+                .piece_selector
+                .is_piece_requested(index as usize)
+        );
         connections[key_b].handle_message(
             PeerMessage::Have { index },
             &mut state_ref,
@@ -416,8 +481,7 @@ fn have() {
         assert!(
             torrent_state
                 .piece_selector
-                .interesting_peer_pieces(key_b)
-                .unwrap()[index as usize]
+                .peer_has_piece(key_b, index as usize)
         );
 
         let key_c = connections.insert_established_with_key(|k| generate_peer(true, k));
@@ -445,7 +509,7 @@ fn have() {
         );
         assert!(connections[key_a].inflight.is_empty());
         let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 0);
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
         // To ensure we do not miss the completion event
         std::thread::sleep(Duration::from_millis(100));
         let torrent_state = state_ref.state().unwrap();
@@ -468,12 +532,7 @@ fn have() {
         // Piece is NOT interesting since it's completed
         assert!(!connections[key_c].is_interesting);
         let torrent_state = state_ref.state().unwrap();
-        assert!(
-            !torrent_state
-                .piece_selector
-                .interesting_peer_pieces(key_c)
-                .unwrap()[index as usize]
-        );
+        assert!(!torrent_state.piece_selector.is_interesting(key_c));
     });
 }
 
@@ -518,7 +577,7 @@ fn have_without_interest() {
 
         let torrent_state = state_ref.state().unwrap();
         // Needed to avoid hitting asserts
-        torrent_state.piece_selector.mark_downloaded(7);
+        receive_piece(&mut torrent_state.piece_selector, 7);
         torrent_state.piece_selector.mark_complete(7);
         let mut connections = ConnectionManager::new(PeerId::generate(), 128);
         let key_a = connections.insert_established_with_key(|k| generate_peer(true, k));
@@ -541,9 +600,7 @@ fn have_without_interest() {
         assert!(
             !torrent_state
                 .piece_selector
-                .interesting_peer_pieces(connections[key_a].conn_id)
-                .unwrap()
-                .any()
+                .is_interesting(connections[key_a].conn_id)
         );
     });
 }
@@ -585,13 +642,8 @@ fn slow_start() {
         );
 
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         assert_eq!(index, 1);
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
         connections[key].handle_message(
             PeerMessage::Piece {
                 index: 1,
@@ -642,13 +694,8 @@ fn slow_start() {
             scope,
         );
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         assert_eq!(index, 2);
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
         connections[key].handle_message(
             PeerMessage::Piece {
                 index: 2,
@@ -692,13 +739,8 @@ fn slow_start() {
         );
 
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         assert_eq!(index, 3);
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
         connections[key].handle_message(
             PeerMessage::Piece {
                 index: 3,
@@ -759,12 +801,7 @@ fn desired_queue_size() {
         connections[key].peer_choking = false;
         connections[key].slow_start = false;
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         connections[key].handle_message(
             PeerMessage::Piece {
                 index,
@@ -844,35 +881,14 @@ fn peer_choke_recv_supports_fast() {
         );
         assert!(!connections[key].peer_choking);
 
-        // Now allocate additional pieces manually
-        let mut allocated_pieces = Vec::new();
-
-        // Get the first piece that was allocated during unchoke
-        let torrent_state = state_ref.state().unwrap();
-        if let Some(piece) = torrent_state.pieces.iter().position(|p| p.is_some()) {
-            allocated_pieces.push(piece as i32);
-        }
-
-        // Allocate 5 more pieces
-        for _ in 0..5 {
-            let torrent_state = state_ref.state().unwrap();
-            if let Some(index) = connections[key].next_piece(&mut torrent_state.piece_selector) {
-                allocated_pieces.push(index);
-                let torrent_state = state_ref.state().unwrap();
-                let mut subpieces = torrent_state.allocate_piece(index, key);
-                connections[key].append_and_fill(&mut subpieces);
-            }
-        }
-
-        assert_eq!(allocated_pieces.len(), 6);
-        let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 6);
+        // Two pieces are requested straight away
         assert_eq!(connections[key].target_inflight, 4);
-        assert_eq!(connections[key].queued.len(), 8);
         assert_eq!(connections[key].inflight.len(), 4);
+        let torrent_state = state_ref.state().unwrap();
+        assert_eq!(torrent_state.piece_selector.total_requested(), 2);
 
         // Complete the first piece
-        let first_piece = allocated_pieces[0];
+        let first_piece = connections[key].inflight[0].index;
         connections[key].handle_message(
             PeerMessage::Piece {
                 index: first_piece,
@@ -904,13 +920,10 @@ fn peer_choke_recv_supports_fast() {
         // Want an odd number here to test releasing in flight pieces
         assert_eq!(connections[key].target_inflight, 9);
         assert_eq!(connections[key].inflight.len(), 9);
-        assert_eq!(connections[key].queued.len(), 1);
+        // Everything but a single subpiece has been requested by now
+        let torrent_state = state_ref.state().unwrap();
+        assert_eq!(torrent_state.piece_selector.total_requested(), 5);
 
-        for index in allocated_pieces.iter().skip(1) {
-            // The last allocated piece should still be allocated
-            let torrent_state = state_ref.state().unwrap();
-            assert!(torrent_state.piece_selector.is_allocated(*index as usize));
-        }
         connections[key].handle_message(
             PeerMessage::Choke,
             &mut state_ref,
@@ -919,16 +932,27 @@ fn peer_choke_recv_supports_fast() {
         );
         assert!(connections[key].peer_choking);
         assert_eq!(connections[key].target_inflight, 9);
+        // The peer still has to answer all requests
         assert_eq!(connections[key].inflight.len(), 9);
-        assert!(connections[key].queued.is_empty());
-        // 1 piece completed (pending hashing), one was released
         let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 4);
-        assert!(
-            !torrent_state
-                .piece_selector
-                .is_allocated(*allocated_pieces.last().unwrap() as usize)
-        );
+        assert_eq!(torrent_state.piece_selector.total_requested(), 5);
+
+        while let Some(subpiece) = connections[key].inflight.front().copied() {
+            connections[key].handle_message(
+                PeerMessage::RejectRequest {
+                    index: subpiece.index,
+                    begin: subpiece.offset,
+                    length: subpiece.size,
+                },
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+        }
+        // Everything is up for grabs again but nothing new is requested from this peer
+        assert!(connections[key].pending_disconnect.is_none());
+        let torrent_state = state_ref.state().unwrap();
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
     });
 }
 
@@ -965,35 +989,14 @@ fn peer_choke_recv_does_not_support_fast() {
         );
         assert!(!connections[key].peer_choking);
 
-        // Now allocate additional pieces manually
-        let mut allocated_pieces = Vec::new();
-
-        // Get the first piece that was allocated during unchoke
-        let torrent_state = state_ref.state().unwrap();
-        if let Some(piece) = torrent_state.pieces.iter().position(|p| p.is_some()) {
-            allocated_pieces.push(piece as i32);
-        }
-
-        // Allocate 5 more pieces
-        for _ in 0..5 {
-            let torrent_state = state_ref.state().unwrap();
-            if let Some(index) = connections[key].next_piece(&mut torrent_state.piece_selector) {
-                allocated_pieces.push(index);
-                let torrent_state = state_ref.state().unwrap();
-                let mut subpieces = torrent_state.allocate_piece(index, key);
-                connections[key].append_and_fill(&mut subpieces);
-            }
-        }
-
-        assert_eq!(allocated_pieces.len(), 6);
-        let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 6);
+        // Two pieces are requested straight away
         assert_eq!(connections[key].target_inflight, 4);
-        assert_eq!(connections[key].queued.len(), 8);
         assert_eq!(connections[key].inflight.len(), 4);
+        let torrent_state = state_ref.state().unwrap();
+        assert_eq!(torrent_state.piece_selector.total_requested(), 2);
 
         // Complete the first piece
-        let first_piece = allocated_pieces[0];
+        let first_piece = connections[key].inflight[0].index;
         connections[key].handle_message(
             PeerMessage::Piece {
                 index: first_piece,
@@ -1025,13 +1028,9 @@ fn peer_choke_recv_does_not_support_fast() {
         // Want an odd number here to test releasing in flight pieces
         assert_eq!(connections[key].target_inflight, 9);
         assert_eq!(connections[key].inflight.len(), 9);
-        assert_eq!(connections[key].queued.len(), 1);
+        // Everything but a single subpiece has been requested by now
         let torrent_state = state_ref.state().unwrap();
-        assert!(
-            torrent_state
-                .piece_selector
-                .is_allocated(*allocated_pieces.last().unwrap() as usize)
-        );
+        assert_eq!(torrent_state.piece_selector.total_requested(), 5);
 
         connections[key].handle_message(
             PeerMessage::Choke,
@@ -1041,16 +1040,10 @@ fn peer_choke_recv_does_not_support_fast() {
         );
         assert!(connections[key].peer_choking);
         assert_eq!(connections[key].target_inflight, 9);
+        // All requests are implicitly rejected
         assert_eq!(connections[key].inflight.len(), 0);
-        assert_eq!(connections[key].queued.len(), 0);
-        // 1 piece completed (pending hashing), one was released
         let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 0);
-        // index = first_piece is not inflight over the network but pending hashing and thus is
-        // still marked inflight
-        for i in allocated_pieces.iter().skip(1) {
-            assert!(!torrent_state.piece_selector.is_allocated(*i as usize));
-        }
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
     });
 }
 
@@ -1074,10 +1067,9 @@ fn unchoke_recv() {
         );
         assert!(!connections[key].peer_choking);
         // No intrest so nothing is downloaded
-        assert!(connections[key].queued.is_empty());
         assert!(connections[key].inflight.is_empty());
         let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 0);
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
 
         let key = connections.insert_established_with_key(|k| generate_peer(true, k));
         connections[key].handle_message(
@@ -1096,9 +1088,9 @@ fn unchoke_recv() {
         );
         assert!(!connections[key].peer_choking);
         // Peer is interesting so we start downloading
-        assert!(!(connections[key].queued.is_empty() && connections[key].inflight.is_empty()));
+        assert!(!connections[key].inflight.is_empty());
         let torrent_state = state_ref.state().unwrap();
-        assert!(!torrent_state.pieces.is_empty());
+        assert!(torrent_state.piece_selector.total_requested() > 0);
     });
 }
 
@@ -1159,18 +1151,16 @@ fn bitfield_recv() {
                 assert!(
                     !torrent_state
                         .piece_selector
-                        .interesting_peer_pieces(connections[key_a].conn_id)
-                        .unwrap()[i]
+                        .peer_has_piece(connections[key_a].conn_id, i)
                 );
             } else {
                 assert!(
                     torrent_state
                         .piece_selector
-                        .interesting_peer_pieces(connections[key_a].conn_id)
-                        .unwrap()[i]
+                        .peer_has_piece(connections[key_a].conn_id, i)
                 );
                 // MOCK that the pieces have been completed by a
-                torrent_state.piece_selector.mark_downloaded(i);
+                receive_piece(&mut torrent_state.piece_selector, i);
                 torrent_state.piece_selector.mark_complete(i);
             }
         }
@@ -1268,18 +1258,9 @@ fn interest_is_updated_when_recv_piece() {
                 .bitfield_received(connections[key].conn_id)
         );
 
-        let index_a = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index_a, key);
-        connections[key].append_and_fill(&mut subpieces);
-        let index_b = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index_b, key);
-        connections[key].append_and_fill(&mut subpieces);
+        let index_a = request_next_piece(&mut connections[key], torrent_state).unwrap();
+        let index_b = request_next_piece(&mut connections[key], torrent_state).unwrap();
         assert_eq!(connections[key].inflight.len(), 4);
-        assert!(connections[key].queued.is_empty());
 
         connections[key].handle_message(
             PeerMessage::Piece {
@@ -1379,16 +1360,8 @@ fn send_have_to_peers_when_piece_completes() {
             scope,
         );
         let torrent_state = state_ref.state().unwrap();
-        let index_a = connections[key_a]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index_a, key_a);
-        connections[key_a].append_and_fill(&mut subpieces);
-        let index_b = connections[key_b]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index_b, key_b);
-        connections[key_b].append_and_fill(&mut subpieces);
+        let index_a = request_next_piece(&mut connections[key_a], torrent_state).unwrap();
+        let index_b = request_next_piece(&mut connections[key_b], torrent_state).unwrap();
 
         connections[key_a].handle_message(
             PeerMessage::Piece {
@@ -1518,18 +1491,18 @@ fn piece_recv() {
         );
 
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         let prev_target_infligt = connections[key].target_inflight;
-        assert_eq!(torrent_state.num_allocated(), 1);
-        assert!(torrent_state.pieces[index as usize].is_some());
-        connections[key].append_and_fill(&mut subpieces);
+        assert_eq!(torrent_state.piece_selector.total_requested(), 1);
+        // Nothing is kept in memory until the first subpiece arrives
+        assert!(torrent_state.pieces[index as usize].is_none());
         assert_eq!(connections[key].inflight.len(), 2);
-        assert!(connections[key].queued.is_empty());
-        assert_eq!(torrent_state.piece_selector.total_allocated(), 1);
-        assert!(torrent_state.piece_selector.is_allocated(index as usize));
+        assert_eq!(torrent_state.piece_selector.total_requested(), 1);
+        assert!(
+            torrent_state
+                .piece_selector
+                .is_piece_requested(index as usize)
+        );
         assert_eq!(torrent_state.piece_selector.total_completed(), 0);
 
         let now = Instant::now();
@@ -1544,23 +1517,13 @@ fn piece_recv() {
             scope,
         );
         let torrent_state = state_ref.state().unwrap();
-        assert!(
-            torrent_state.pieces[index as usize]
-                .as_ref()
-                .unwrap()
-                .completed_subpieces[0]
-        );
+        assert!(torrent_state.piece_selector.has_received(index, 0));
         assert_eq!(connections[key].inflight.len(), 1);
         assert_eq!(connections[key].target_inflight, prev_target_infligt + 1);
         assert!(now - connections[key].last_seen < Duration::from_millis(1));
         assert!(now - connections[key].last_received_subpiece.unwrap() < Duration::from_millis(1));
-        assert!(
-            !torrent_state.pieces[index as usize]
-                .as_ref()
-                .unwrap()
-                .completed_subpieces
-                .all()
-        );
+        assert!(torrent_state.pieces[index as usize].is_some());
+        assert!(!torrent_state.piece_selector.has_downloaded(index as usize));
 
         connections[key].handle_message(
             PeerMessage::Piece {
@@ -1575,7 +1538,7 @@ fn piece_recv() {
         assert!(connections[key].inflight.is_empty());
         assert_eq!(connections[key].target_inflight, prev_target_infligt + 2);
         let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 0);
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
         // To ensure we do not miss the completion event
         std::thread::sleep(Duration::from_millis(100));
         simulate_disk_write_completion(
@@ -1585,8 +1548,12 @@ fn piece_recv() {
             &mut event_tx,
             &[index],
         );
-        assert_eq!(torrent_state.piece_selector.total_allocated(), 0);
-        assert!(!torrent_state.piece_selector.is_allocated(index as usize));
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
+        assert!(
+            !torrent_state
+                .piece_selector
+                .is_piece_requested(index as usize)
+        );
         assert!(torrent_state.piece_selector.has_downloaded(index as usize));
         assert_eq!(torrent_state.piece_selector.total_completed(), 1);
     });
@@ -1613,11 +1580,7 @@ fn handles_duplicate_piece_recv_non_fast_ext() {
         );
         let prev_target_infligt = connections[key].target_inflight;
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         connections[key].handle_message(
             PeerMessage::Piece {
                 index,
@@ -1663,7 +1626,7 @@ fn handles_duplicate_piece_recv_non_fast_ext() {
         );
         assert!(connections[key].inflight.is_empty());
         let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 0);
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
         // To ensure we do not miss the completion event
         std::thread::sleep(Duration::from_millis(100));
         simulate_disk_write_completion(
@@ -1673,8 +1636,12 @@ fn handles_duplicate_piece_recv_non_fast_ext() {
             &mut event_tx,
             &[index],
         );
-        assert_eq!(torrent_state.piece_selector.total_allocated(), 0);
-        assert!(!torrent_state.piece_selector.is_allocated(index as usize));
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
+        assert!(
+            !torrent_state
+                .piece_selector
+                .is_piece_requested(index as usize)
+        );
         assert!(torrent_state.piece_selector.has_downloaded(index as usize));
         assert_eq!(torrent_state.piece_selector.total_completed(), 1);
         connections[key].handle_message(
@@ -1688,8 +1655,12 @@ fn handles_duplicate_piece_recv_non_fast_ext() {
             scope,
         );
         let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.piece_selector.total_allocated(), 0);
-        assert!(!torrent_state.piece_selector.is_allocated(index as usize));
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
+        assert!(
+            !torrent_state
+                .piece_selector
+                .is_piece_requested(index as usize)
+        );
         assert!(torrent_state.piece_selector.has_downloaded(index as usize));
         assert_eq!(torrent_state.piece_selector.total_completed(), 1);
     });
@@ -1713,8 +1684,7 @@ fn invalid_piece() {
         let torrent_state = state_ref.state().unwrap();
         let num_pieces = torrent_state.num_pieces() as i32;
         let piece_len = torrent_state.piece_selector.piece_len(2);
-        let mut subpieces = torrent_state.allocate_piece(2, connections[key].conn_id);
-        connections[key].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[key], torrent_state, 2);
         assert!(connections[key].pending_disconnect.is_none());
 
         // Negative piece index
@@ -1780,13 +1750,8 @@ fn invalid_piece() {
 
         // None of the invalid messages affected the piece being downloaded
         let torrent_state = state_ref.state().unwrap();
-        assert!(
-            !torrent_state.pieces[2]
-                .as_ref()
-                .unwrap()
-                .completed_subpieces
-                .any()
-        );
+        assert!(torrent_state.pieces[2].is_none());
+        assert_eq!(connections[key].inflight.len(), 2);
         assert!(pending_disk_operations.is_empty());
     });
 }
@@ -1811,9 +1776,7 @@ fn unrequested_piece_disconnects_fast_ext_peer() {
                 scope,
             );
         }
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(2, connections[key_a].conn_id);
-        connections[key_a].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[key_a], state_ref.state().unwrap(), 2);
         assert!(connections[key_b].inflight.is_empty());
 
         connections[key_b].handle_message(
@@ -1833,12 +1796,7 @@ fn unrequested_piece_disconnects_fast_ext_peer() {
         // The data is discarded and the peer that actually requested the subpiece
         // is left untouched
         let torrent_state = state_ref.state().unwrap();
-        assert!(
-            !torrent_state.pieces[2]
-                .as_ref()
-                .unwrap()
-                .completed_subpieces[0]
-        );
+        assert!(!torrent_state.piece_selector.has_received(2, 0));
         assert!(connections[key_a].pending_disconnect.is_none());
         assert_eq!(connections[key_a].inflight.len(), 2);
         assert!(pending_disk_operations.is_empty());
@@ -1860,9 +1818,7 @@ fn duplicate_piece_recv_disconnects_fast_ext_peer() {
             &mut pending_disk_operations,
             scope,
         );
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(2, connections[key].conn_id);
-        connections[key].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[key], state_ref.state().unwrap(), 2);
         assert_eq!(connections[key].inflight.len(), 2);
 
         connections[key].handle_message(
@@ -1909,10 +1865,8 @@ fn duplicate_piece_recv_disconnects_fast_ext_peer() {
         // Only the first copy of the subpiece was stored and the piece is still
         // waiting for the remaining subpiece
         let torrent_state = state_ref.state().unwrap();
-        let piece = torrent_state.pieces[2].as_ref().unwrap();
-        assert!(piece.completed_subpieces[0]);
-        assert_eq!(piece.completed_subpieces.count_ones(), 1);
-        assert!(!piece.is_complete());
+        assert!(torrent_state.piece_selector.has_received(2, 0));
+        assert!(!torrent_state.piece_selector.has_received(2, SUBPIECE_SIZE));
         assert!(pending_disk_operations.is_empty());
     });
 }
@@ -1934,9 +1888,7 @@ fn truncated_subpiece_response_disconnects() {
                 &mut pending_disk_operations,
                 scope,
             );
-            let torrent_state = state_ref.state().unwrap();
-            let mut subpieces = torrent_state.allocate_piece(2, connections[key].conn_id);
-            connections[key].append_and_fill(&mut subpieces);
+            request_piece(&mut connections[key], state_ref.state().unwrap(), 2);
             assert_eq!(connections[key].inflight.len(), 2);
 
             // The subpiece was requested but the peer responds with less data than
@@ -1958,12 +1910,15 @@ fn truncated_subpiece_response_disconnects() {
                 ),
                 "A {data_len} byte subpiece response should be rejected"
             );
-            // The partial data is not stored and the piece is kept allocated
+            // The partial data is not stored
             let torrent_state = state_ref.state().unwrap();
-            let piece = torrent_state.pieces[2].as_ref().unwrap();
-            assert!(!piece.completed_subpieces[0]);
-            assert!(!piece.is_complete());
+            assert!(!torrent_state.piece_selector.has_received(2, 0));
+            assert!(torrent_state.pieces[2].is_none());
             assert!(pending_disk_operations.is_empty());
+            // and the subpiece can be requested from someone else
+            connections[key].on_disconnect(&mut state_ref);
+            let torrent_state = state_ref.state().unwrap();
+            assert!(!torrent_state.piece_selector.is_piece_requested(2));
         }
     });
 }
@@ -1990,9 +1945,7 @@ fn duplicate_piece_recv_from_separate_peers_is_accepted() {
         }
         // Both peers request the same piece, as happens in endgame mode
         for key in [key_a, key_b] {
-            let torrent_state = state_ref.state().unwrap();
-            let mut subpieces = torrent_state.allocate_piece(2, connections[key].conn_id);
-            connections[key].append_and_fill(&mut subpieces);
+            request_piece(&mut connections[key], state_ref.state().unwrap(), 2);
             assert_eq!(connections[key].inflight.len(), 2);
         }
 
@@ -2012,12 +1965,7 @@ fn duplicate_piece_recv_from_separate_peers_is_accepted() {
             assert_eq!(connections[key].inflight.len(), 1);
         }
         let torrent_state = state_ref.state().unwrap();
-        assert!(
-            torrent_state.pieces[2]
-                .as_ref()
-                .unwrap()
-                .completed_subpieces[0]
-        );
+        assert!(torrent_state.piece_selector.has_received(2, 0));
         assert!(pending_disk_operations.is_empty());
 
         connections[key_a].handle_message(
@@ -2093,14 +2041,9 @@ fn snubbed_peer() {
         );
         connections[key].is_interesting = true;
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         assert_eq!(connections[key].inflight.len(), 2);
-        assert!(connections[key].queued.is_empty());
-        assert_eq!(torrent_state.num_allocated(), 1);
+        assert_eq!(torrent_state.piece_selector.total_requested(), 1);
         connections[key].handle_message(
             PeerMessage::Piece {
                 index,
@@ -2118,7 +2061,7 @@ fn snubbed_peer() {
         // Simulate time passing
         connections[key].last_received_subpiece = Some(Instant::now() - Duration::from_secs(3));
         assert_eq!(connections[key].inflight.len(), 1);
-        assert!(state_ref.state().unwrap().holds_piece(index, key));
+        assert!(!connections[key].inflight[0].released);
         tick(
             &Duration::from_secs(1),
             &mut connections,
@@ -2127,15 +2070,17 @@ fn snubbed_peer() {
         );
         assert!(!connections[key].slow_start);
         assert!(connections[key].snubbed);
-        assert!(
-            !state_ref
-                .state()
-                .unwrap()
-                .holds_piece(connections[key].inflight[0].index, key)
-        );
+        assert!(connections[key].inflight[0].released);
         let torrent_state = state_ref.state().unwrap();
-        assert!(!torrent_state.piece_selector.is_allocated(index as usize));
-        assert_eq!(torrent_state.num_allocated(), 1);
+        // Nobody is working on the piece anymore
+        assert!(torrent_state.pieces[index as usize].is_none());
+        assert!(!torrent_state.piece_selector.has_received(index, 0));
+        assert!(
+            !torrent_state
+                .piece_selector
+                .is_piece_requested(index as usize)
+        );
+        assert_eq!(torrent_state.piece_selector.total_requested(), 1);
         assert_eq!(connections[key].target_inflight, 1);
         assert_eq!(connections[key].inflight.len(), 2);
         let inflight = connections[key].inflight[1];
@@ -2216,11 +2161,7 @@ fn choked_peer_with_empty_inflight_is_not_snubbed() {
         connections[key].is_interesting = true;
 
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         // Receive a subpiece so we have an rtt sample (request_timeout drops to
         // its 2s floor) and a populated timeout anchor.
         connections[key].handle_message(
@@ -2295,11 +2236,7 @@ fn fast_ext_peer_rejecting_while_choked_is_not_snubbed() {
         connections[key].is_interesting = true;
 
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
+        let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
         // Receive a subpiece so we have an rtt sample (request_timeout drops to
         // its 2s floor) and a populated timeout anchor.
         connections[key].handle_message(
@@ -2339,13 +2276,13 @@ fn fast_ext_peer_rejecting_while_choked_is_not_snubbed() {
         }
         assert!(connections[key].pending_disconnect.is_none());
         assert!(connections[key].inflight.is_empty());
-        assert!(connections[key].last_received_subpiece.is_some());
+        // The anchor is cleared with the last request, otherwise the next request would
+        // be measured from a stale one and time out right away.
+        assert!(connections[key].last_received_subpiece.is_none());
 
-        // Let the timeout window elapse on the now-stale anchor.
+        // Nothing is in flight, so the adaptive timeout must NOT fire even if there
+        // would be a stale anchor.
         connections[key].last_received_subpiece = Some(Instant::now() - Duration::from_secs(3));
-
-        // Nothing is in flight, so the adaptive timeout must NOT fire even though
-        // the anchor is stale.
         tick(
             &Duration::from_secs(1),
             &mut connections,
@@ -2386,11 +2323,7 @@ fn stalled_connection_is_snubbed() {
         connections[key].is_interesting = true;
 
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
+        request_next_piece(&mut connections[key], torrent_state).unwrap();
         assert!(!connections[key].inflight.is_empty());
         assert!(!connections[key].snubbed);
         assert!(connections[key].slow_start);
@@ -2443,18 +2376,11 @@ fn reject_request_requests_new() {
         );
         connections[key_a].is_interesting = true;
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key_a]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, connections[key_a].conn_id);
-        connections[key_a].append_and_fill(&mut subpieces);
+        let index = request_next_piece(&mut connections[key_a], torrent_state).unwrap();
         assert_eq!(connections[key_a].inflight.len(), 2);
-        assert!(connections[key_a].inflight.contains(&Subpiece {
-            index,
-            offset: 0,
-            size: SUBPIECE_SIZE,
-        }));
-        assert_eq!(torrent_state.num_allocated(), 1);
+        let rejected = connections[key_a].inflight[0];
+        assert_eq!((rejected.index, rejected.offset), (index, 0));
+        assert_eq!(torrent_state.piece_selector.total_requested(), 1);
         connections[key_a].handle_message(
             PeerMessage::RejectRequest {
                 index,
@@ -2465,16 +2391,24 @@ fn reject_request_requests_new() {
             &mut pending_disk_operations,
             scope,
         );
-        assert!(!connections[key_a].inflight.contains(&Subpiece {
-            index,
-            offset: 0,
-            size: SUBPIECE_SIZE,
-        }));
-        // New piece started
-        let torrent_state = state_ref.state().unwrap();
-        assert_eq!(torrent_state.num_allocated(), 1);
-        assert!(!torrent_state.piece_selector.is_allocated(index as usize));
-        assert_eq!(connections[key_a].inflight.len(), 3);
+        assert!(!connections[key_a].inflight.contains(&rejected));
+        // The request window is filled up with other pieces, nothing
+        // more is requested from the piece that was rejected
+        assert_eq!(connections[key_a].inflight.len(), 4);
+        assert_eq!(
+            connections[key_a]
+                .inflight
+                .iter()
+                .filter(|subpiece| subpiece.index == index)
+                .count(),
+            1
+        );
+        // Other peers may request it though
+        let key_b = connections.insert_established_with_key(|k| generate_peer(true, k));
+        let piece_selector = &mut state_ref.state().unwrap().piece_selector;
+        piece_selector.peer_gained_piece(key_b, index as usize);
+        assert_eq!(piece_selector.find_piece(key_b, &[]), Some(index));
+        assert!(piece_selector.take_free(index, 2).eq([rejected]));
     });
 }
 
@@ -2520,8 +2454,7 @@ fn invalid_reject_request() {
         let torrent_state = state_ref.state().unwrap();
         let num_pieces = torrent_state.num_pieces() as i32;
         let piece_len = torrent_state.piece_selector.piece_len(2);
-        let mut subpieces = torrent_state.allocate_piece(2, connections[key_a].conn_id);
-        connections[key_a].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[key_a], torrent_state, 2);
         assert!(connections[key_a].pending_disconnect.is_none());
 
         // Negative piece index
@@ -2611,118 +2544,69 @@ fn invalid_reject_request() {
 #[test]
 fn endgame_mode() {
     let mut download_state = setup_test();
-    let mut event_q = Queue::<TorrentEvent, 512>::new();
-    let (mut event_tx, _event_rx) = event_q.split();
 
     rayon::in_place_scope(|scope| {
         let mut state_ref = download_state.as_ref();
         let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
         let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key_a = connections.insert_established_with_key(|k| generate_peer(true, k));
-
-        connections[key_a].handle_message(
-            PeerMessage::HaveAll,
+        let key_a = unchoked_seed(
+            &mut connections,
             &mut state_ref,
             &mut pending_disk_operations,
             scope,
+            true,
         );
-
-        let key_b = connections.insert_established_with_key(|k| generate_peer(true, k));
-
-        connections[key_b].handle_message(
-            PeerMessage::HaveAll,
+        let key_b = unchoked_seed(
+            &mut connections,
             &mut state_ref,
             &mut pending_disk_operations,
             scope,
+            true,
         );
-
         let torrent_state = state_ref.state().unwrap();
         // no need for this test
         torrent_state.piece_buffer_pool.stop_tracking();
+        let num_subpieces = torrent_state.num_pieces() * 2;
 
-        // Set up so that half of the pieces have been requested and that a part of those have been
-        // completed
-        let num_pieces_half = torrent_state.num_pieces() / 2;
-        for i in 0..num_pieces_half {
-            let torrent_state = state_ref.state().unwrap();
-            let index = connections[key_a]
-                .next_piece(&mut torrent_state.piece_selector)
-                .unwrap();
-            assert!(!connections[key_a].endgame);
-            let mut subpieces = torrent_state.allocate_piece(index, key_a);
-            connections[key_a].append_and_fill(&mut subpieces);
-            if i % 2 == 0 {
-                connections[key_a].handle_message(
-                    PeerMessage::Piece {
-                        index,
-                        begin: 0,
-                        data: vec![3; SUBPIECE_SIZE as usize].into(),
-                    },
-                    &mut state_ref,
-                    &mut pending_disk_operations,
-                    scope,
-                );
-                connections[key_a].handle_message(
-                    PeerMessage::Piece {
-                        index,
-                        begin: SUBPIECE_SIZE,
-                        data: vec![3; SUBPIECE_SIZE as usize].into(),
-                    },
-                    &mut state_ref,
-                    &mut pending_disk_operations,
-                    scope,
-                );
-            }
-        }
-        // To ensure we do not miss the completion event
-        std::thread::sleep(Duration::from_millis(100));
-        let torrent_state = state_ref.state().unwrap();
-        simulate_disk_write_completion(
-            torrent_state,
-            &mut pending_disk_operations,
-            &mut connections,
-            &mut event_tx,
-            &[1, 4],
-        );
+        // Everything is requested from the first peer
+        connections[key_a].target_inflight = num_subpieces + 1;
+        connections[key_a].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert_eq!(connections[key_a].inflight.len(), num_subpieces);
         assert!(!connections[key_a].endgame);
-        assert!(!connections[key_b].endgame);
-        let torrent_state = state_ref.state().unwrap();
-        let remaining = torrent_state.num_pieces()
-            - torrent_state.piece_selector.total_allocated()
-            - torrent_state.piece_selector.total_completed();
-        // request the rest from the other peer so that everything has been allocated
-        for _ in 0..remaining {
-            let torrent_state = state_ref.state().unwrap();
-            let index = connections[key_b]
-                .next_piece(&mut torrent_state.piece_selector)
-                .unwrap();
-            assert!(!connections[key_b].endgame);
-            let torrent_state = state_ref.state().unwrap();
-            let mut subpieces = torrent_state.allocate_piece(index, key_b);
-            connections[key_b].append_and_fill(&mut subpieces);
+
+        // The other peer is idle so it helps out, but only with a single subpiece at a time
+        let mut duplicates = Vec::new();
+        for _ in 0..num_subpieces {
+            connections[key_b].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+            assert!(connections[key_b].endgame);
+            assert_eq!(connections[key_b].inflight.len(), 1);
+            let duplicate = connections[key_b].inflight[0];
+            assert!(connections[key_a].inflight.contains(&duplicate));
+            // Never request something that already has been received
+            assert!(!duplicates.contains(&duplicate));
+            duplicates.push(duplicate);
+            deliver(
+                &mut connections[key_b],
+                duplicate,
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
         }
-        for _ in 0..remaining {
-            let torrent_state = state_ref.state().unwrap();
-            let index = connections[key_a]
-                .next_piece(&mut torrent_state.piece_selector)
-                .unwrap();
-            assert!(connections[key_a].endgame);
-            // Never request something we are in the process of downloading
-            assert!(
-                !connections[key_a]
-                    .queued
-                    .iter()
-                    .any(|piece| piece.index == index)
+        // Nothing is left
+        connections[key_b].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert!(connections[key_b].inflight.is_empty());
+
+        // The first peer hasn't done anything wrong if it answers as well
+        for duplicate in duplicates {
+            deliver(
+                &mut connections[key_a],
+                duplicate,
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
             );
-            assert!(
-                !connections[key_a]
-                    .inflight
-                    .iter()
-                    .any(|piece| piece.index == index)
-            );
-            let torrent_state = state_ref.state().unwrap();
-            let mut subpieces = torrent_state.allocate_piece(index, key_a);
-            connections[key_a].append_and_fill(&mut subpieces);
+            assert!(connections[key_a].pending_disconnect.is_none());
         }
     });
 }
@@ -5225,9 +5109,9 @@ fn handshake_queues_bitfield_when_partially_completed() {
         // check so it must not be announced
         let mut state_ref = download_state.as_ref();
         let piece_selector = &mut state_ref.state().unwrap().piece_selector;
-        piece_selector.mark_downloaded(2);
+        receive_piece(piece_selector, 2);
         piece_selector.mark_complete(2);
-        piece_selector.mark_downloaded(5);
+        receive_piece(piece_selector, 5);
     }
 
     let mut expected = bitvec::bitvec!(u8, bitvec::order::Msb0; 0; num_pieces);
@@ -5487,11 +5371,7 @@ fn upload_only_extension_message_sent_on_torrent_complete() {
         // Download all pieces to complete the torrent
         for _i in 0..num_pieces {
             let torrent_state = state_ref.state().unwrap();
-            let index = connections[key]
-                .next_piece(&mut torrent_state.piece_selector)
-                .unwrap();
-            let mut subpieces = torrent_state.allocate_piece(index, key);
-            connections[key].append_and_fill(&mut subpieces);
+            let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
 
             // Complete the piece
             connections[key].handle_message(
@@ -5600,11 +5480,7 @@ fn redundant_connection_disconnect_both_upload_only() {
         // Download all pieces to complete the torrent
         for _i in 0..num_pieces {
             let torrent_state = state_ref.state().unwrap();
-            let index = connections[key]
-                .next_piece(&mut torrent_state.piece_selector)
-                .unwrap();
-            let mut subpieces = torrent_state.allocate_piece(index, key);
-            connections[key].append_and_fill(&mut subpieces);
+            let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
 
             // Complete the piece
             connections[key].handle_message(
@@ -5681,11 +5557,7 @@ fn no_disconnect_when_peer_not_upload_only() {
         // Download all pieces to complete the torrent
         for _i in 0..num_pieces {
             let torrent_state = state_ref.state().unwrap();
-            let index = connections[key]
-                .next_piece(&mut torrent_state.piece_selector)
-                .unwrap();
-            let mut subpieces = torrent_state.allocate_piece(index, key);
-            connections[key].append_and_fill(&mut subpieces);
+            let index = request_next_piece(&mut connections[key], torrent_state).unwrap();
 
             // Complete the piece
             connections[key].handle_message(
@@ -5773,11 +5645,7 @@ fn disconnect_upload_only_peer_when_no_longer_interesting() {
 
         // Download a piece from key_b to make progress
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key_b]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key_b);
-        connections[key_b].append_and_fill(&mut subpieces);
+        let index = request_next_piece(&mut connections[key_b], torrent_state).unwrap();
 
         connections[key_b].handle_message(
             PeerMessage::Piece {
@@ -5820,15 +5688,13 @@ fn disconnect_upload_only_peer_when_no_longer_interesting() {
         let mut expected_pieces = Vec::new();
         for _i in 0..(num_pieces - 1) {
             let torrent_state = state_ref.state().unwrap();
-            let index = connections[key_b].next_piece(&mut torrent_state.piece_selector);
+            let index = request_next_piece(&mut connections[key_b], torrent_state);
 
             if index.is_none() {
                 break;
             }
             let index = index.unwrap();
             expected_pieces.push(index);
-            let mut subpieces = torrent_state.allocate_piece(index, key_b);
-            connections[key_b].append_and_fill(&mut subpieces);
 
             connections[key_b].handle_message(
                 PeerMessage::Piece {
@@ -6605,9 +6471,7 @@ fn hash_failure_from_single_downloader_disconnects_immediately() {
         );
 
         let index = 0;
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[key], state_ref.state().unwrap(), index);
 
         assert_eq!(connections[key].trust(), 0);
         // The test torrent is all `3`s, so `9`s are a protocol legal response
@@ -6668,9 +6532,7 @@ fn hash_failure_with_multiple_downloaders_penalizes_without_disconnecting() {
         let index = 0;
         // Both peers race the same piece, as they would in endgame mode
         for key in [key_a, key_b] {
-            let torrent_state = state_ref.state().unwrap();
-            let mut subpieces = torrent_state.allocate_piece(index, key);
-            connections[key].append_and_fill(&mut subpieces);
+            request_piece(&mut connections[key], state_ref.state().unwrap(), index);
         }
 
         // Only peer A sent corrupt data (the torrent is all `3`s), but that is
@@ -6746,8 +6608,7 @@ fn hash_failure_makes_piece_pickable_from_peers_that_lost_the_race() {
             keys.push(key);
         }
         for key in &keys {
-            let mut subpieces = state_ref.state().unwrap().allocate_piece(index, *key);
-            connections[*key].append_and_fill(&mut subpieces);
+            request_piece(&mut connections[*key], state_ref.state().unwrap(), index);
         }
 
         // The first peer completes the piece with corrupt data (the torrent is all
@@ -6787,15 +6648,14 @@ fn hash_failure_makes_piece_pickable_from_peers_that_lost_the_race() {
             &mut state_ref,
             &mut event_tx,
         );
-        assert!(state_ref.state().unwrap().holds_piece(index, late));
         assert_eq!(connections[late].inflight.len(), 2);
+        assert!(connections[late].inflight.iter().all(|s| s.index == index));
     });
 }
 
-/// A piece that is being hashed isn't interesting, so a peer announcing it at that
-/// point is not worth telling. That changes if the hash turns out not to match.
+/// The hash might not match so a piece stays interesting until it has been verified
 #[test]
-fn hash_failure_makes_us_interested_in_peers_that_have_the_piece() {
+fn pieces_are_interesting_until_the_hash_is_verified() {
     let mut download_state = setup_test();
 
     rayon::in_place_scope(|scope| {
@@ -6818,8 +6678,7 @@ fn hash_failure_makes_us_interested_in_peers_that_have_the_piece() {
             &mut pending_disk_operations,
             scope,
         );
-        let mut subpieces = state_ref.state().unwrap().allocate_piece(index, corrupt);
-        connections[corrupt].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[corrupt], state_ref.state().unwrap(), index);
         for begin in [0, SUBPIECE_SIZE] {
             connections[corrupt].handle_message(
                 PeerMessage::Piece {
@@ -6840,7 +6699,7 @@ fn hash_failure_makes_us_interested_in_peers_that_have_the_piece() {
             &mut pending_disk_operations,
             scope,
         );
-        assert!(!connections[has_piece].is_interesting);
+        sent_and_marked_interested(&connections[has_piece]);
 
         await_hash_result(
             &mut state_ref,
@@ -6850,8 +6709,12 @@ fn hash_failure_makes_us_interested_in_peers_that_have_the_piece() {
             false,
         );
 
-        sent_and_marked_interested(&connections[has_piece]);
+        assert!(connections[has_piece].is_interesting);
         assert!(!connections[has_nothing].is_interesting);
+        // It can be requested from the peer right away
+        connections[has_piece].peer_choking = false;
+        connections[has_piece].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert_eq!(connections[has_piece].inflight.len(), 2);
     });
 }
 
@@ -6879,9 +6742,7 @@ fn repeated_shared_hash_failures_disconnect_on_the_fourth() {
 
         for index in 0..4 {
             for key in [key_a, key_b] {
-                let torrent_state = state_ref.state().unwrap();
-                let mut subpieces = torrent_state.allocate_piece(index, key);
-                connections[key].append_and_fill(&mut subpieces);
+                request_piece(&mut connections[key], state_ref.state().unwrap(), index);
             }
             // Peer A corrupts every piece, but peer B always shares the blame
             connections[key_a].handle_message(
@@ -6959,9 +6820,7 @@ fn hash_pass_only_credits_peers_that_contributed_bytes() {
         let index = 0;
         // All three peers race the same piece
         for key in [key_a, key_b, key_c] {
-            let torrent_state = state_ref.state().unwrap();
-            let mut subpieces = torrent_state.allocate_piece(index, key);
-            connections[key].append_and_fill(&mut subpieces);
+            request_piece(&mut connections[key], state_ref.state().unwrap(), index);
         }
 
         // Peer a wins the race for the first subpiece
@@ -7057,17 +6916,10 @@ fn unchoked_seed<'scope, 'state: 'scope>(
     key
 }
 
-fn num_holders(state_ref: &mut torrent::StateRef<'_>, index: i32) -> Option<usize> {
-    state_ref.state().unwrap().pieces[index as usize]
-        .as_ref()
-        .map(|piece| piece.holders.len())
-}
-
-// A piece must be deallocated once per allocation, not once per rejected subpiece.
-// Otherwise the later rejects deallocate the piece again after another peer has
-// picked it up, throwing away that peer's allocation.
+// Requests that timed out are up for grabs for other peers but the old peer might still
+// answer, time out again or disconnect. None of that may affect whoever requested it since then.
 #[test]
-fn reject_of_remaining_subpieces_does_not_deallocate_again() {
+fn released_requests_are_not_released_again() {
     let mut download_state = setup_test();
 
     rayon::in_place_scope(|scope| {
@@ -7090,475 +6942,173 @@ fn reject_of_remaining_subpieces_does_not_deallocate_again() {
         );
 
         let torrent_state = state_ref.state().unwrap();
-        let index = connections[key_a]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key_a);
-        connections[key_a].append_and_fill(&mut subpieces);
-        let rejected: Vec<_> = connections[key_a]
-            .inflight
-            .iter()
-            .filter(|s| s.index == index)
-            .copied()
-            .collect();
-        assert_eq!(rejected.len(), 2);
-
-        // First reject releases the piece
-        connections[key_a].handle_message(
-            PeerMessage::RejectRequest {
-                index,
-                begin: rejected[0].offset,
-                length: rejected[0].size,
-            },
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-        );
-        assert_eq!(num_holders(&mut state_ref, index), None);
-        assert!(
-            !state_ref
-                .state()
-                .unwrap()
-                .piece_selector
-                .is_allocated(index as usize)
-        );
-        // The remaining subpiece is still inflight but the piece is no longer held
-        assert_eq!(
-            connections[key_a]
-                .inflight
-                .iter()
-                .filter(|s| s.index == index)
-                .count(),
-            1
-        );
-        assert!(!state_ref.state().unwrap().holds_piece(index, key_a));
+        let index = request_next_piece(&mut connections[key_a], torrent_state).unwrap();
+        connections[key_a].on_request_timeout(torrent_state);
+        assert_eq!(connections[key_a].inflight.len(), 2);
+        assert!(connections[key_a].inflight.iter().all(|s| s.released));
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
 
         // Another peer picks it up
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key_b);
-        connections[key_b].append_and_fill(&mut subpieces);
-        assert_eq!(num_holders(&mut state_ref, index), Some(1));
+        request_piece(&mut connections[key_b], torrent_state, index);
+        let nothing_free = |state_ref: &mut torrent::StateRef<'_>| {
+            let piece_selector = &state_ref.state().unwrap().piece_selector;
+            !piece_selector.piece_has_free(index as usize)
+        };
+        assert!(nothing_free(&mut state_ref));
 
-        // The second reject must not touch peer B's allocation
-        connections[key_a].handle_message(
-            PeerMessage::RejectRequest {
-                index,
-                begin: rejected[1].offset,
-                length: rejected[1].size,
-            },
+        connections[key_a].on_request_timeout(state_ref.state().unwrap());
+        assert!(nothing_free(&mut state_ref));
+
+        let rejected = connections[key_a].inflight[0];
+        reject(
+            &mut connections[key_a],
+            rejected,
             &mut state_ref,
             &mut pending_disk_operations,
             scope,
         );
         assert!(connections[key_a].pending_disconnect.is_none());
-        assert!(!connections[key_a].inflight.iter().any(|s| s.index == index));
-        assert_eq!(num_holders(&mut state_ref, index), Some(1));
-        assert!(
-            state_ref
-                .state()
-                .unwrap()
-                .piece_selector
-                .is_allocated(index as usize)
-        );
-    });
-}
-
-// A fast_ext peer choking us releases the queued part of a piece. The inflight
-// part is rejected afterwards and those rejects must not deallocate it again.
-#[test]
-fn fast_ext_choke_then_reject_deallocates_once() {
-    let mut download_state = setup_test();
-
-    rayon::in_place_scope(|scope| {
-        let mut state_ref = download_state.as_ref();
-        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
-        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key_a = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-        let key_b = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-
-        // One subpiece inflight, the other queued
-        connections[key_a].target_inflight = 1;
-        let torrent_state = state_ref.state().unwrap();
-        let index = connections[key_a]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key_a);
-        connections[key_a].append_and_fill(&mut subpieces);
-        assert_eq!(connections[key_a].inflight.len(), 1);
-        assert_eq!(connections[key_a].queued.len(), 1);
-        let inflight = connections[key_a].inflight[0];
-
-        connections[key_a].handle_message(
-            PeerMessage::Choke,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-        );
-        assert!(connections[key_a].queued.is_empty());
-        assert_eq!(connections[key_a].inflight.len(), 1);
-        assert_eq!(num_holders(&mut state_ref, index), None);
-
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key_b);
-        connections[key_b].append_and_fill(&mut subpieces);
-
-        connections[key_a].handle_message(
-            PeerMessage::RejectRequest {
-                index,
-                begin: inflight.offset,
-                length: inflight.size,
-            },
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-        );
-        assert!(connections[key_a].inflight.is_empty());
-        assert_eq!(num_holders(&mut state_ref, index), Some(1));
-    });
-}
-
-// When a timed out piece also has queued subpieces it was deallocated both
-// explicitly and by release_queued_pieces. In endgame that decrements the ref count
-// held by the other downloader.
-#[test]
-fn request_timeout_with_queued_subpieces_deallocates_once() {
-    let mut download_state = setup_test();
-
-    rayon::in_place_scope(|scope| {
-        let mut state_ref = download_state.as_ref();
-        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
-        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key_a = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-        let key_b = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-
-        connections[key_a].target_inflight = 1;
-        let torrent_state = state_ref.state().unwrap();
-        let index = connections[key_a]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key_a);
-        connections[key_a].append_and_fill(&mut subpieces);
-        assert_eq!(connections[key_a].queued.len(), 1);
-        // Both peers download the same piece like in endgame
-        let mut subpieces = torrent_state.allocate_piece(index, key_b);
-        connections[key_b].append_and_fill(&mut subpieces);
-        assert_eq!(num_holders(&mut state_ref, index), Some(2));
-
-        connections[key_a].on_request_timeout(state_ref.state().unwrap());
-
-        assert!(!connections[key_a].queued.iter().any(|s| s.index == index));
-        let torrent_state = state_ref.state().unwrap();
-        assert!(!torrent_state.holds_piece(index, key_a));
-        assert!(torrent_state.holds_piece(index, key_b));
-        assert_eq!(num_holders(&mut state_ref, index), Some(1));
-    });
-}
-
-// A piece the peer still has outstanding requests for must not be picked again.
-// The peer owes a response to each of those requests and if the piece was
-// reallocated a late reject of the old request would release the new allocation.
-#[test]
-fn piece_with_outstanding_requests_is_not_repicked() {
-    let mut download_state = setup_test();
-
-    rayon::in_place_scope(|scope| {
-        let mut state_ref = download_state.as_ref();
-        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
-        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-
-        let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
-        let rejected: Vec<_> = connections[key]
-            .inflight
-            .iter()
-            .filter(|s| s.index == index)
-            .copied()
-            .collect();
-        assert_eq!(rejected.len(), 2);
-
-        connections[key].handle_message(
-            PeerMessage::RejectRequest {
-                index,
-                begin: rejected[0].offset,
-                length: rejected[0].size,
-            },
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-        );
-        let torrent_state = state_ref.state().unwrap();
-        assert!(!torrent_state.holds_piece(index, key));
-        // The piece is interesting again but the peer still owes us a response
-        // for the other subpiece
-        assert!(
-            torrent_state
-                .piece_selector
-                .interesting_peer_pieces(key)
-                .unwrap()[index as usize]
-        );
-        assert!(connections[key].inflight.contains(&rejected[1]));
-        // Make it the only piece the peer can provide
-        let mut only_index = torrent_state
-            .piece_selector
-            .interesting_peer_pieces(key)
-            .unwrap()
-            .clone();
-        only_index.fill(false);
-        only_index.set(index as usize, true);
-        torrent_state.piece_selector.peer_bitfield(key, only_index);
-        assert_eq!(
-            connections[key].next_piece(&mut torrent_state.piece_selector),
-            None
-        );
-
-        // Once the outstanding request is answered the piece can be picked again
-        connections[key].handle_message(
-            PeerMessage::RejectRequest {
-                index,
-                begin: rejected[1].offset,
-                length: rejected[1].size,
-            },
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-        );
-        assert!(!connections[key].inflight.iter().any(|s| s.index == index));
-        let torrent_state = state_ref.state().unwrap();
-        assert_eq!(
-            connections[key].next_piece(&mut torrent_state.piece_selector),
-            Some(index)
-        );
-    });
-}
-
-// A peer announcing a piece again (redundant Have) marks it as interesting even
-// though this connection already holds it. It must not be picked a second time
-// since that would add the connection as a holder twice and the piece would never
-// be freed.
-#[test]
-fn reannounced_held_piece_is_not_repicked() {
-    let mut download_state = setup_test();
-
-    rayon::in_place_scope(|scope| {
-        let mut state_ref = download_state.as_ref();
-        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
-        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-
-        let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        // Make it the only piece the peer can provide
-        let mut only_index = torrent_state
-            .piece_selector
-            .interesting_peer_pieces(key)
-            .unwrap()
-            .clone();
-        only_index.fill(false);
-        only_index.set(index as usize, true);
-        torrent_state.piece_selector.peer_bitfield(key, only_index);
-        // Keep every subpiece queued so none of them are inflight
-        connections[key].target_inflight = 0;
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
-        assert!(connections[key].inflight.is_empty());
-        assert!(!connections[key].queued.is_empty());
-
-        connections[key].handle_message(
-            PeerMessage::Have { index },
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-        );
-        let torrent_state = state_ref.state().unwrap();
-        assert!(
-            torrent_state
-                .piece_selector
-                .interesting_peer_pieces(key)
-                .unwrap()[index as usize]
-        );
-        assert_eq!(
-            connections[key].next_piece(&mut torrent_state.piece_selector),
-            None
-        );
-        assert_eq!(num_holders(&mut state_ref, index), Some(1));
-
-        // Releasing it frees the piece
-        connections[key].release_all_pieces(state_ref.state().unwrap());
-        assert_eq!(num_holders(&mut state_ref, index), None);
-    });
-}
-
-// Once every inflight request belongs to a piece that has already been released
-// (here: timed out) a timeout has no inflight piece left to release. The pieces
-// that are only queued must still be released
-#[test]
-fn request_timeout_without_held_inflight_releases_queued() {
-    let mut download_state = setup_test();
-
-    rayon::in_place_scope(|scope| {
-        let mut state_ref = download_state.as_ref();
-        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
-        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-
-        let torrent_state = state_ref.state().unwrap();
-        let timed_out_index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(timed_out_index, key);
-        connections[key].append_and_fill(&mut subpieces);
-        assert!(connections[key].queued.is_empty());
-        assert!(connections[key].inflight.len() >= 2);
-
-        // Releases the timed out piece and picks a new one. The stale requests
-        // fill the request window so the new piece is only queued.
-        connections[key].on_request_timeout(state_ref.state().unwrap());
-        let torrent_state = state_ref.state().unwrap();
-        assert!(!torrent_state.holds_piece(timed_out_index, key));
-        let queued_index = connections[key].queued.front().unwrap().index;
-        assert!(torrent_state.holds_piece(queued_index, key));
-        assert!(
-            connections[key]
-                .inflight
-                .iter()
-                .all(|s| s.index == timed_out_index)
-        );
-
-        // No inflight request belongs to a held piece anymore
-        connections[key].on_request_timeout(state_ref.state().unwrap());
-        let torrent_state = state_ref.state().unwrap();
-        assert!(connections[key].queued.is_empty());
-        assert!(!torrent_state.holds_piece(queued_index, key));
-        assert_eq!(num_holders(&mut state_ref, queued_index), None);
-        assert_eq!(connections[key].target_inflight, 1);
-    });
-}
-
-// A disconnecting peer must release the pieces it only has inflight, but not
-// the ones it has already released.
-#[test]
-fn disconnect_releases_inflight_pieces_once() {
-    let mut download_state = setup_test();
-
-    rayon::in_place_scope(|scope| {
-        let mut state_ref = download_state.as_ref();
-        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
-        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key_a = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-        let key_b = unchoked_seed(
-            &mut connections,
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-            true,
-        );
-
-        let torrent_state = state_ref.state().unwrap();
-        let released_index = connections[key_a]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(released_index, key_a);
-        connections[key_a].append_and_fill(&mut subpieces);
-        let rejected = connections[key_a].inflight[0];
-        // Rejecting one subpiece releases the piece and starts a new one
-        connections[key_a].handle_message(
-            PeerMessage::RejectRequest {
-                index: rejected.index,
-                begin: rejected.offset,
-                length: rejected.size,
-            },
-            &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
-        );
-        let held_index = connections[key_a]
-            .inflight
-            .iter()
-            .find(|s| s.index != released_index)
-            .unwrap()
-            .index;
-        assert!(connections[key_a].queued.is_empty());
-        assert_eq!(num_holders(&mut state_ref, held_index), Some(1));
-
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(released_index, key_b);
-        connections[key_b].append_and_fill(&mut subpieces);
+        assert!(nothing_free(&mut state_ref));
 
         connections[key_a].on_disconnect(&mut state_ref);
+        assert!(nothing_free(&mut state_ref));
+
+        connections[key_b].on_disconnect(&mut state_ref);
+        let torrent_state = state_ref.state().unwrap();
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
+    });
+}
+
+// The peer might just be slow so it isn't stripped of everything at once
+#[test]
+fn request_timeout_releases_one_piece_at_a_time() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
 
         let torrent_state = state_ref.state().unwrap();
+        let first = request_next_piece(&mut connections[key], torrent_state).unwrap();
+        let second = request_next_piece(&mut connections[key], torrent_state).unwrap();
+        assert_ne!(first, second);
+
+        connections[key].on_request_timeout(torrent_state);
+        assert!(
+            torrent_state
+                .piece_selector
+                .is_piece_requested(first as usize)
+        );
         assert!(
             !torrent_state
                 .piece_selector
-                .is_allocated(held_index as usize)
+                .is_piece_requested(second as usize)
         );
-        assert_eq!(num_holders(&mut state_ref, held_index), None);
-        // Peer B's allocation is untouched
-        assert_eq!(num_holders(&mut state_ref, released_index), Some(1));
+
+        connections[key].on_request_timeout(torrent_state);
+        assert!(
+            !torrent_state
+                .piece_selector
+                .is_piece_requested(first as usize)
+        );
+
+        // The requests that weren't answered fill up the entire request
+        // window so nothing else is requested
+        assert_eq!(connections[key].inflight.len(), 4);
+        assert_eq!(connections[key].target_inflight, 1);
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
     });
 }
 
-// A snubbed peer whose request window is full (possibly with timed out requests
-// that are never answered) must not get a new piece queued up, it would stay
-// allocated to the peer until the next timeout. Healthy peers still get a piece
-// queued ahead so they have something to request once a slot frees up.
+// The peer owes a response to each request that timed out so there is
+// no point in requesting the same thing from it again.
 #[test]
-fn snubbed_peer_with_full_request_window_gets_no_new_piece() {
+fn piece_with_released_requests_is_not_requested_again() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        connections[key].handle_message(
+            PeerMessage::Have { index: 5 },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].peer_choking = false;
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        let requests: Vec<_> = connections[key].inflight.iter().copied().collect();
+        assert_eq!(requests.len(), 2);
+
+        connections[key].on_request_timeout(state_ref.state().unwrap());
+        connections[key].target_inflight = 4;
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert_eq!(connections[key].inflight.len(), 2);
+
+        // It's not released anymore once the peer has answered
+        deliver(
+            &mut connections[key],
+            requests[0],
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert_eq!(connections[key].inflight.len(), 1);
+        // The late data was accepted
+        let torrent_state = state_ref.state().unwrap();
+        assert!(torrent_state.piece_selector.has_received(5, 0));
+        deliver(
+            &mut connections[key],
+            requests[1],
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        assert!(connections[key].pending_disconnect.is_none());
+        let torrent_state = state_ref.state().unwrap();
+        assert!(torrent_state.piece_selector.has_downloaded(5));
+        torrent_state.piece_buffer_pool.stop_tracking();
+    });
+}
+
+#[test]
+fn reannounced_piece_is_not_requested_again() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        connections[key].peer_choking = false;
+        for _ in 0..2 {
+            connections[key].handle_message(
+                PeerMessage::Have { index: 5 },
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+            connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+            assert_eq!(connections[key].inflight.len(), 2);
+        }
+    });
+}
+
+// A single reject doesn't mean that the peer never can provide the piece and there might not be
+// anyone else that has it. It shouldn't be requested over and over again either.
+#[test]
+fn rejected_piece_is_requested_again_after_tick() {
     let mut download_state = setup_test();
     let mut event_q = Queue::<TorrentEvent, 512>::new();
     let (mut event_tx, _event_rx) = event_q.split();
@@ -7568,29 +7118,286 @@ fn snubbed_peer_with_full_request_window_gets_no_new_piece() {
         let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
         let mut connections = ConnectionManager::new(PeerId::generate(), 128);
         let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        connections[key].peer_choking = false;
         connections[key].handle_message(
-            PeerMessage::HaveAll,
+            PeerMessage::Have { index: 5 },
             &mut state_ref,
             &mut pending_disk_operations,
             scope,
         );
-        // Hack to prevent this from requesting things
-        connections[key].is_interesting = false;
-        connections[key].handle_message(
-            PeerMessage::Unchoke,
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        while let Some(rejected) = connections[key].inflight.front().copied() {
+            let num_inflight = connections[key].inflight.len();
+            reject(
+                &mut connections[key],
+                rejected,
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+            assert_eq!(connections[key].inflight.len(), num_inflight - 1);
+        }
+        assert!(connections[key].is_interesting);
+
+        tick(
+            &Duration::from_secs(1),
+            &mut connections,
             &mut state_ref,
-            &mut pending_disk_operations,
-            scope,
+            &mut event_tx,
         );
-        connections[key].is_interesting = true;
-        let torrent_state = state_ref.state().unwrap();
-        let index = connections[key]
-            .next_piece(&mut torrent_state.piece_selector)
-            .unwrap();
-        let mut subpieces = torrent_state.allocate_piece(index, key);
-        connections[key].append_and_fill(&mut subpieces);
         assert_eq!(connections[key].inflight.len(), 2);
-        assert!(connections[key].queued.is_empty());
+        assert!(connections[key].inflight.iter().all(|s| s.index == 5));
+    });
+}
+
+// Regression test: the piece must be remembered when all requests
+// are answered, otherwise it's abandoned halfway through
+#[test]
+fn piece_is_finished_before_starting_on_another() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let torrent_state = state_ref.state().unwrap();
+        // no need for this test
+        torrent_state.piece_buffer_pool.stop_tracking();
+        let num_pieces = torrent_state.num_pieces();
+        connections[key].slow_start = false;
+        connections[key].target_inflight = 1;
+
+        let mut requested = Vec::new();
+        for _ in 0..num_pieces * 2 {
+            connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+            assert_eq!(connections[key].inflight.len(), 1);
+            let subpiece = connections[key].inflight[0];
+            requested.push(subpiece.index);
+            deliver(
+                &mut connections[key],
+                subpiece,
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+        }
+        for piece in requested.chunks(2) {
+            assert_eq!(piece[0], piece[1]);
+        }
+        requested.sort_unstable();
+        requested.dedup();
+        assert_eq!(requested.len(), num_pieces);
+    });
+}
+
+#[test]
+fn new_requests_are_sent_as_data_arrives() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert_eq!(connections[key].inflight.len(), 4);
+        // Two pieces arrive at once
+        let mut incoming = Vec::new();
+        for subpiece in connections[key].inflight.iter() {
+            PeerMessage::Piece {
+                index: subpiece.index,
+                begin: subpiece.offset,
+                data: vec![3; subpiece.size as usize].into(),
+            }
+            .encode(&mut incoming);
+        }
+        connections[key].outgoing_msgs_buffer.clear();
+        connections[key].stateful_decoder.append_data(&incoming);
+        conn_parse_and_handle_msgs(
+            &mut connections[key],
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        state_ref.state().unwrap().piece_buffer_pool.stop_tracking();
+
+        // The window grows in slow start and it's filled up without having to wait for a tick
+        assert_eq!(connections[key].target_inflight, 8);
+        assert_eq!(connections[key].inflight.len(), 8);
+        assert_eq!(connections[key].outgoing_msgs_buffer.len(), 8);
+    });
+}
+
+#[test]
+fn progress_is_discarded_once_nobody_works_on_the_piece() {
+    let mut download_state = setup_test();
+    let mut event_q = Queue::<TorrentEvent, 512>::new();
+    let (mut event_tx, _event_rx) = event_q.split();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key_a = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let key_b = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let torrent_state = state_ref.state().unwrap();
+        let index = request_next_piece(&mut connections[key_a], torrent_state).unwrap();
+        let requests: Vec<_> = connections[key_a].inflight.iter().copied().collect();
+        deliver(
+            &mut connections[key_a],
+            requests[0],
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+
+        // The rest of the piece is taken over by another peer
+        let torrent_state = state_ref.state().unwrap();
+        connections[key_a].on_request_timeout(torrent_state);
+        request_piece(&mut connections[key_b], torrent_state, index);
+        torrent_state.discard_abandoned_pieces(&mut connections);
+        assert!(torrent_state.piece_selector.has_received(index, 0));
+        assert!(torrent_state.pieces[index as usize].is_some());
+
+        // Now there is nobody left
+        connections[key_b].release_all_requests(&mut torrent_state.piece_selector);
+        connections[key_a].is_interesting = false;
+        connections[key_b].is_interesting = false;
+        tick(
+            &Duration::from_secs(1),
+            &mut connections,
+            &mut state_ref,
+            &mut event_tx,
+        );
+        let torrent_state = state_ref.state().unwrap();
+        assert!(!torrent_state.piece_selector.has_received(index, 0));
+        assert!(!torrent_state.piece_selector.is_in_progress(index as usize));
+        assert!(torrent_state.pieces[index as usize].is_none());
+    });
+}
+
+#[test]
+fn first_received_copy_is_kept() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key_a = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let key_b = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let torrent_state = state_ref.state().unwrap();
+        for key in [key_a, key_b] {
+            request_piece(&mut connections[key], torrent_state, 2);
+        }
+        let data = |byte| vec![byte; SUBPIECE_SIZE as usize];
+        assert!(torrent_state.on_subpiece(key_a, 2, 0, &data(1)).is_none());
+        // Peer B loses the race for the same subpiece. Its copy is dropped, so it must not be
+        // credited or blamed for data that never landed in the buffer
+        assert!(torrent_state.on_subpiece(key_b, 2, 0, &data(2)).is_none());
+        let piece = torrent_state.pieces[2].as_ref().unwrap();
+        assert_eq!(&piece.downloaders[..], &[key_a]);
+
+        // It does deliver the last one
+        let piece = torrent_state
+            .on_subpiece(key_b, 2, SUBPIECE_SIZE, &data(2))
+            .unwrap();
+        assert_eq!(&piece.downloaders[..], &[key_a, key_b]);
+        assert_eq!(piece.piece_data.raw_slice(), [data(1), data(2)].concat());
+        assert!(torrent_state.pieces[2].is_none());
+        torrent_state
+            .piece_buffer_pool
+            .return_buffer(piece.piece_data);
+    });
+}
+
+#[test]
+fn disconnect_releases_requests() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let torrent_state = state_ref.state().unwrap();
+        request_next_piece(&mut connections[key], torrent_state).unwrap();
+        assert_eq!(torrent_state.piece_selector.total_requested(), 1);
+
+        connections[key].on_disconnect(&mut state_ref);
+
+        let torrent_state = state_ref.state().unwrap();
+        assert_eq!(torrent_state.piece_selector.total_requested(), 0);
+        // The peer doesn't count towards the availability anymore
+        assert!(!torrent_state.piece_selector.bitfield_received(key));
+    });
+}
+
+// The request window of a snubbed peer might be filled by timed out
+// requests that never are answered, nothing new should be requested.
+#[test]
+fn full_request_window_gets_no_new_requests() {
+    let mut download_state = setup_test();
+    let mut event_q = Queue::<TorrentEvent, 512>::new();
+    let (mut event_tx, _event_rx) = event_q.split();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        let torrent_state = state_ref.state().unwrap();
+        request_next_piece(&mut connections[key], torrent_state).unwrap();
+        assert_eq!(connections[key].inflight.len(), 2);
 
         // Snubbed with the request window filled by the inflight requests
         connections[key].snubbed = true;
@@ -7605,21 +7412,7 @@ fn snubbed_peer_with_full_request_window_gets_no_new_piece() {
             &mut state_ref,
             &mut event_tx,
         );
-        assert!(connections[key].queued.is_empty());
         assert_eq!(connections[key].inflight.len(), 2);
-        assert_eq!(state_ref.state().unwrap().num_allocated(), 1);
-
-        // A healthy peer with a full window still gets a piece queued ahead
-        connections[key].snubbed = false;
-        connections[key].last_received_subpiece = Some(Instant::now());
-        tick(
-            &Duration::from_secs(1),
-            &mut connections,
-            &mut state_ref,
-            &mut event_tx,
-        );
-        assert!(!connections[key].queued.is_empty());
-        assert_eq!(state_ref.state().unwrap().num_allocated(), 2);
     });
 }
 
@@ -7712,8 +7505,7 @@ fn dont_have_basic_makes_peer_uninteresting() {
         assert!(
             !torrent_state
                 .piece_selector
-                .interesting_peer_pieces(connections[key].conn_id)
-                .unwrap()[5]
+                .peer_has_piece(connections[key].conn_id, 5)
         );
     });
 }
@@ -7771,17 +7563,13 @@ fn dont_have_with_other_pieces_keeps_interest() {
         );
 
         let torrent_state = state_ref.state().unwrap();
-        let bits = torrent_state
-            .piece_selector
-            .interesting_peer_pieces(connections[key].conn_id)
-            .unwrap();
-        assert!(!bits[5]);
-        assert!(bits[6]);
+        assert!(!torrent_state.piece_selector.peer_has_piece(key, 5));
+        assert!(torrent_state.piece_selector.peer_has_piece(key, 6));
     });
 }
 
 #[test]
-fn dont_have_clears_inflight_and_queued_non_fast_ext() {
+fn dont_have_clears_inflight_non_fast_ext() {
     let mut download_state = setup_test();
 
     rayon::in_place_scope(|scope| {
@@ -7810,9 +7598,7 @@ fn dont_have_clears_inflight_and_queued_non_fast_ext() {
         connections[key].peer_choking = false;
 
         // Allocate piece 5 and fill the request queue
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(5, connections[key].conn_id);
-        connections[key].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[key], state_ref.state().unwrap(), 5);
 
         assert!(
             connections[key].inflight.iter().any(|s| s.index == 5),
@@ -7835,8 +7621,11 @@ fn dont_have_clears_inflight_and_queued_non_fast_ext() {
             "inflight for piece 5 must be cleared without fast_ext"
         );
         assert!(
-            connections[key].queued.iter().all(|s| s.index != 5),
-            "queued for piece 5 must be cleared"
+            !state_ref
+                .state()
+                .unwrap()
+                .piece_selector
+                .is_piece_requested(5)
         );
         assert!(connections[key].pending_disconnect.is_none());
     });
@@ -7871,9 +7660,7 @@ fn dont_have_keeps_inflight_with_fast_ext() {
         );
         connections[key].peer_choking = false;
 
-        let torrent_state = state_ref.state().unwrap();
-        let mut subpieces = torrent_state.allocate_piece(5, connections[key].conn_id);
-        connections[key].append_and_fill(&mut subpieces);
+        request_piece(&mut connections[key], state_ref.state().unwrap(), 5);
 
         let inflight_before = connections[key].inflight.len();
         assert!(inflight_before > 0);
@@ -7894,63 +7681,148 @@ fn dont_have_keeps_inflight_with_fast_ext() {
         // inflight untouched
         assert_eq!(connections[key].inflight.len(), inflight_before);
         assert!(connections[key].inflight.iter().all(|s| s.index == 5));
-        // queued cleared (never sent, no RejectRequest will ever come)
-        assert!(connections[key].queued.is_empty());
+        // but the piece can be requested from other peers
+        assert!(
+            !state_ref
+                .state()
+                .unwrap()
+                .piece_selector
+                .is_piece_requested(5)
+        );
         assert!(connections[key].pending_disconnect.is_none());
     });
 }
 
 #[test]
-fn dont_have_survives_hash_failure_interest_recompute() {
+fn choking_peer_is_only_asked_for_allowed_fast_pieces() {
     let mut download_state = setup_test();
 
     rayon::in_place_scope(|scope| {
         let mut state_ref = download_state.as_ref();
         let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
         let mut connections = ConnectionManager::new(PeerId::generate(), 128);
-        let key = connections.insert_established_with_key(|k| generate_peer(false, k));
-        connections[key].extended_extension = true;
+        let other = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        request_piece(&mut connections[other], state_ref.state().unwrap(), 2);
 
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
         connections[key].handle_message(
-            PeerMessage::Extended {
-                id: 0,
-                data: b"d1:md11:lt_donthavei5eee".to_vec().into(),
-            },
+            PeerMessage::HaveAll,
             &mut state_ref,
             &mut pending_disk_operations,
             scope,
         );
+        assert!(connections[key].is_interesting);
+        assert!(connections[key].peer_choking);
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        // Not even things that others have requested
+        assert!(connections[key].inflight.is_empty());
+
+        connections[key].handle_message(
+            PeerMessage::AllowedFast { index: 3 },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        assert_eq!(connections[key].inflight.len(), 2);
+        assert!(connections[key].inflight.iter().all(|s| s.index == 3));
+
+        // It's not asked again if it doesn't answer
+        connections[key].on_request_timeout(state_ref.state().unwrap());
+        connections[key].target_inflight = 4;
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert_eq!(connections[key].inflight.len(), 2);
+    });
+}
+
+#[test]
+fn rejected_endgame_request_is_not_repeated() {
+    let mut download_state = setup_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let other = unchoked_seed(
+            &mut connections,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+            true,
+        );
+        request_piece(&mut connections[other], state_ref.state().unwrap(), 5);
+
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        connections[key].peer_choking = false;
         connections[key].handle_message(
             PeerMessage::Have { index: 5 },
             &mut state_ref,
             &mut pending_disk_operations,
             scope,
         );
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert!(connections[key].endgame);
+        assert_eq!(connections[key].inflight.len(), 1);
 
-        // Allocate piece 5 to this peer so interesting bit flips off
-        let torrent_state = state_ref.state().unwrap();
-        let _ = torrent_state.allocate_piece(5, connections[key].conn_id);
-
-        // Peer sends DontHave(5)
-        connections[key].handle_message(
-            PeerMessage::Extended {
-                id: 3,
-                data: (5u32).to_be_bytes().to_vec().into(),
-            },
+        let rejected = connections[key].inflight[0];
+        reject(
+            &mut connections[key],
+            rejected,
             &mut state_ref,
             &mut pending_disk_operations,
             scope,
         );
+        assert!(connections[key].inflight.is_empty());
 
-        // Simulate hash failure: deallocate + recompute interest
-        let torrent_state = state_ref.state().unwrap();
-        let still_interesting = torrent_state
-            .piece_selector
-            .update_peer_piece_intrest(connections[key].conn_id, 5);
-
-        assert!(
-            !still_interesting,
-            "peer that dropped piece 5 must NOT be re-marked interesting after recompute"
+        // Endgame mode ends once there is something else to request
+        connections[key].handle_message(
+            PeerMessage::Have { index: 6 },
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
         );
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        assert!(!connections[key].endgame);
+        assert_eq!(connections[key].inflight.len(), 2);
+        assert!(connections[key].inflight.iter().all(|s| s.index == 6));
+    });
+}
+
+// Pieces are allowed fast before we know how many pieces there are so the index can't be
+// trusted
+#[test]
+fn invalid_allowed_fast_index_before_metadata_is_ignored() {
+    let (mut download_state, metadata) = setup_uninitialized_test();
+
+    rayon::in_place_scope(|scope| {
+        let mut state_ref = download_state.as_ref();
+        let mut pending_disk_operations: Vec<DiskOp> = Vec::new();
+        let mut connections = ConnectionManager::new(PeerId::generate(), 128);
+        let key = connections.insert_established_with_key(|k| generate_peer(true, k));
+        for index in [i32::MAX, 3] {
+            connections[key].handle_message(
+                PeerMessage::AllowedFast { index },
+                &mut state_ref,
+                &mut pending_disk_operations,
+                scope,
+            );
+        }
+        state_ref.init(metadata).unwrap();
+        connections[key].handle_message(
+            PeerMessage::HaveAll,
+            &mut state_ref,
+            &mut pending_disk_operations,
+            scope,
+        );
+        assert!(connections[key].peer_choking);
+        connections[key].fill_request_queue(&mut state_ref.state().unwrap().piece_selector);
+        // Only the valid one is requested
+        assert!(!connections[key].inflight.is_empty());
+        assert!(connections[key].inflight.iter().all(|s| s.index == 3));
     });
 }
