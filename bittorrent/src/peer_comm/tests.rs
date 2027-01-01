@@ -3713,12 +3713,12 @@ fn requests_above_outstanding_limit_are_rejected() {
         }
         // Only the last one is above the limit
         assert_eq!(pending_disk_operations.len(), 2);
-        assert_eq!(peer.inflight_disk_reads, 2);
+        assert_eq!(peer.inflight_subpiece_reads, 2);
         assert_eq!(peer.outgoing_msgs_buffer.last(), Some(&reject));
         pending_disk_operations.clear();
 
         // The requests are still outstanding when the data has been read but not sent
-        peer.inflight_disk_reads = 0;
+        peer.inflight_subpiece_reads = 0;
         for _ in 0..2 {
             peer.send_piece(1, 0, vec![3; SUBPIECE_SIZE as usize].into());
         }

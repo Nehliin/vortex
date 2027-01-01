@@ -25,7 +25,6 @@ use crate::{
 
 use super::{extended_protocol::ExtensionProtocol, peer_protocol::ParsedHandshake};
 
-/// Max number of rejects waiting to be sent to a peer before it's disconnected.
 pub(crate) const MAX_QUEUED_REJECTS: usize = 1024;
 
 // Inspired by
@@ -406,13 +405,20 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
         self.outgoing_msgs_buffer.push(PeerMessage::Have { index });
     }
 
-    fn reject_request(&mut self, index: i32, begin: i32, length: i32) {
+    fn reject_request(
+        &mut self,
+        index: i32,
+        begin: i32,
+        length: i32,
+        max_outstanding_requests: usize,
+    ) {
+        let max_queued_rejects = MAX_QUEUED_REJECTS.max(max_outstanding_requests.saturating_mul(2));
         let queued_rejects = self
             .outgoing_msgs_buffer
             .iter()
             .filter(|msg| matches!(msg, PeerMessage::RejectRequest { .. }))
             .count();
-        if queued_rejects >= MAX_QUEUED_REJECTS {
+        if queued_rejects >= max_queued_rejects {
             // Nothing more is queued since messages are still handled until
             // the disconnect is executed
             self.pending_disconnect = Some(DisconnectReason::ProtocolError(
@@ -1021,7 +1027,8 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                                 .iter()
                                 .filter(|msg| matches!(msg, PeerMessage::Piece { .. }))
                                 .count();
-                            if self.inflight_subpiece_reads + queued_pieces >= max_outstanding_requests
+                            if self.inflight_subpiece_reads + queued_pieces
+                                >= max_outstanding_requests
                             {
                                 log::warn!(
                                     "[Peer: {}] Piece request ignored/rejected, too many outstanding requests",
@@ -1055,7 +1062,7 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                     }
                 };
                 if !handle_req() && self.fast_ext {
-                    self.reject_request(index, begin, length);
+                    self.reject_request(index, begin, length, max_outstanding_requests);
                 }
             }
             PeerMessage::RejectRequest {
@@ -1165,7 +1172,12 @@ impl<'scope, 'f_store: 'scope> PeerConnection {
                     }) {
                         // We've not already queued up a response
                         // so reject the request
-                        self.reject_request(subpiece.index, subpiece.offset, subpiece.size);
+                        self.reject_request(
+                            subpiece.index,
+                            subpiece.offset,
+                            subpiece.size,
+                            state_ref.config.max_reported_outstanding_requests as usize,
+                        );
                     }
                 }
             }
